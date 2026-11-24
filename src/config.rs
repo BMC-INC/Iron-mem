@@ -49,6 +49,8 @@ pub struct Config {
     /// Empty means all namespaces, but only after a capability is granted.
     #[serde(default)]
     pub mcp_namespaces: Vec<String>,
+    /// Optional authenticated proxy for the loopback Streamable HTTP endpoint.
+    pub mcp_gateway: Option<McpGatewayConfig>,
     #[serde(default)]
     pub embedding: EmbeddingConfig,
     #[serde(default)]
@@ -82,6 +84,16 @@ pub struct Config {
     /// Purpose-bound memory egress. Disabled and permissive by default.
     #[serde(default)]
     pub influence: InfluenceConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpGatewayConfig {
+    pub issuer: String,
+    pub audience: String,
+    #[serde(default)]
+    pub diagnostics_emails: Vec<String>,
+    #[serde(default)]
+    pub diagnostics_namespaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -844,6 +856,7 @@ impl Default for Config {
             auth_token: None,
             mcp_capabilities: Vec::new(),
             mcp_namespaces: Vec::new(),
+            mcp_gateway: None,
             embedding: EmbeddingConfig::default(),
             rerank: RerankConfig::default(),
             llm_retry: LlmRetryConfig::default(),

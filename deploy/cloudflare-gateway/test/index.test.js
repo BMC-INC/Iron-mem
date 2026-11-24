@@ -81,7 +81,7 @@ test("exposes only the MCP path and methods", async () => {
   assert.equal(disallowed.headers.get("allow"), "GET, POST, DELETE");
 });
 
-test("proxies Streamable HTTP while stripping credentials", async () => {
+test("forwards only the signed Access assertion and MCP headers", async () => {
   let receivedUrl;
   let receivedInit;
   const env = fakeEnvironment(async (url, init) => {
@@ -93,6 +93,7 @@ test("proxies Streamable HTTP while stripping credentials", async () => {
         "content-type": "application/json",
         "mcp-session-id": "session-123",
         "set-cookie": "must-not-leave-origin=true",
+        "cf-access-jwt-assertion": "must-not-leave-origin",
       },
     });
   });
@@ -109,6 +110,8 @@ test("proxies Streamable HTTP while stripping credentials", async () => {
         "mcp-protocol-version": "2025-11-25",
         "mcp-session-id": "session-123",
         "x-forwarded-for": "203.0.113.8",
+        "cf-access-authenticated-user-email": "spoofed@example.com",
+        "x-ironmem-access-subject": "spoofed-subject",
       },
       body: '{"jsonrpc":"2.0","id":1,"method":"initialize"}',
     }),
@@ -122,7 +125,9 @@ test("proxies Streamable HTTP while stripping credentials", async () => {
   assert.equal(receivedInit.headers.get("mcp-protocol-version"), "2025-11-25");
   assert.equal(receivedInit.headers.get("mcp-session-id"), "session-123");
   assert.equal(receivedInit.headers.has("authorization"), false);
-  assert.equal(receivedInit.headers.has("cf-access-jwt-assertion"), false);
+  assert.equal(receivedInit.headers.get("cf-access-jwt-assertion"), "edge-token");
+  assert.equal(receivedInit.headers.has("cf-access-authenticated-user-email"), false);
+  assert.equal(receivedInit.headers.has("x-ironmem-access-subject"), false);
   assert.equal(receivedInit.headers.has("cookie"), false);
   assert.equal(receivedInit.headers.has("x-forwarded-for"), false);
   assert.equal(await new Response(receivedInit.body).text(), '{"jsonrpc":"2.0","id":1,"method":"initialize"}');
@@ -131,6 +136,7 @@ test("proxies Streamable HTTP while stripping credentials", async () => {
   assert.equal(response.headers.get("content-type"), "application/json");
   assert.equal(response.headers.get("mcp-session-id"), "session-123");
   assert.equal(response.headers.has("set-cookie"), false);
+  assert.equal(response.headers.has("cf-access-jwt-assertion"), false);
 });
 
 test("preserves the standard headers required by modern MCP requests", async () => {
