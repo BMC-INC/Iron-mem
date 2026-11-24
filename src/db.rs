@@ -8075,6 +8075,44 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[tokio::test]
+    async fn wal_search_reads_while_another_connection_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let url = sqlite_file_url(&temp.path().join("memory.db"));
+        let writer = Database::new(&url).await?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+            .fetch_one(&writer.pool)
+            .await?;
+        assert_eq!(mode, "wal");
+        writer.migrate().await?;
+
+        let project = "/tmp/concurrent-search";
+        let session = create_session(&writer, project).await?;
+        let memory = insert_memory(&writer, project, &session, "concurrent recall", None).await?;
+        let reader = Database::new(&url).await?;
+
+        // In rollback-journal mode an exclusive writer blocks this read.
+        // With WAL the independent reader sees the last committed snapshot.
+        let mut transaction = writer.pool.begin_with("BEGIN EXCLUSIVE").await?;
+        sqlx::query("UPDATE sessions SET ended_at = 1 WHERE id = $1")
+            .bind(&session)
+            .execute(&mut *transaction)
+            .await?;
+        let matches = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            search_memories(&reader, project, "concurrent recall", 5),
+        )
+        .await??;
+        transaction.rollback().await?;
+        assert_eq!(
+            matches.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [memory]
+        );
+        writer.pool.close().await;
+        reader.pool.close().await;
+        Ok(())
+    }
+
     #[test]
     fn sqlite_file_url_formats_windows_and_unix_paths() {
         assert_eq!(
