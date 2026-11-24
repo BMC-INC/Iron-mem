@@ -126,8 +126,9 @@ fn build_prompt(observations: &[Observation]) -> String {
 
     lines.push(String::new());
     lines.push("Respond with EXACTLY this format, nothing else:".to_string());
+    lines.push("Focus on decisions, lasting changes, specific findings, and reusable procedures. Leave routine command invocations, successful exit notices, file listings, and incidental file reads or edits in the source transcript. If a tool run matters, state the finding or outcome it established.".to_string());
     lines.push("SUMMARY: [3-6 sentences. PRESERVE every specific: exact dates and times, proper nouns (people, places, organizations, events), quantities, file names, and key quoted statements. Keep causal relationships (X because Y). When the work involves code, still capture what was built/changed/decided, errors resolved, and patterns established. Do not generalize specifics away — write \"attended an LGBTQ support group on 7 May 2023\", never \"attended social events\".]".to_string());
-    lines.push("FACTS: [one atomic fact per line, each starting with \"- \". Be EXHAUSTIVE — extract EVERY concrete fact stated; do not summarize, merge, or skip. Each fact must stand completely on its own: name the person or subject explicitly (never a bare \"she/he/they/it\"), and carry any date, place, quantity, or proper noun it involves, e.g. \"- Caroline researched adoption agencies\" or \"- Melanie painted a sunrise in 2022\". Omit only greetings and filler. If there are genuinely no concrete facts, write \"- none\".]".to_string());
+    lines.push("FACTS: [one atomic fact per line, each starting with \"- \". Extract each durable fact, decision, or finding and keep it self-contained: name the subject explicitly and carry its dates, places, quantities, and proper nouns, e.g. \"- Caroline researched adoption agencies\" or \"- Melanie painted a sunrise in 2022\". If there are none, write \"- none\".]".to_string());
     lines.push(
         "TAGS: [8-12 space-separated lowercase keywords: technologies, file names, concepts]"
             .to_string(),
@@ -274,7 +275,10 @@ fn push_fact(facts: &mut Vec<String>, line: &str) {
         .or_else(|| trimmed.strip_prefix('-'));
     if let Some(f) = bullet {
         let f = f.trim();
-        if !f.is_empty() && !f.eq_ignore_ascii_case("none") {
+        if !f.is_empty()
+            && !f.eq_ignore_ascii_case("none")
+            && !crate::activity::is_source_summary(f)
+        {
             facts.push(f.to_string());
         }
     }
@@ -473,7 +477,7 @@ fn build_coverage_prompt(observations: &[Observation], existing: &[String]) -> S
     }
     lines.push(String::new());
     lines.push(
-        "Re-read the transcript carefully. List ONLY concrete facts that are explicitly stated or strongly implied in the transcript but are MISSING from the list above. Same rules as extraction: one atomic fact per line starting with \"- \"; each fact must stand on its own — name the person or subject explicitly (never a bare \"she/he/they/it\"), and carry every date, place, quantity, or proper noun it involves; resolve relative dates (\"yesterday\", \"last week\") to absolute dates where the transcript makes them clear. Do NOT repeat facts already listed. Omit greetings and filler.".to_string(),
+        "Re-read the transcript carefully. List missing decisions, durable facts, and findings that are explicitly stated or strongly implied. State material outcomes of tool use and omit routine commands, exit notices, file listings, and incidental reads or edits. Put each new fact on a separate \"- \" line. Name the subject and carry its dates, places, quantities, and proper nouns. Resolve relative dates where the transcript makes them clear.".to_string(),
     );
     lines.push("Respond with EXACTLY this format, nothing else:".to_string());
     lines.push(
@@ -925,7 +929,7 @@ mod tests {
 
     #[test]
     fn parse_response_extracts_facts_block() {
-        let r = parse_response("SUMMARY: s\nFACTS:\n- Caroline joined the LGBTQ group on 7 May 2023\n- Melanie painted a sunrise in 2022\nTAGS: a b\nIMPORTANCE: 6");
+        let r = parse_response("SUMMARY: s\nFACTS:\n- Caroline joined the LGBTQ group on 7 May 2023\n- The user executed the command `ls /tmp/execlayer` to list files.\n- Melanie painted a sunrise in 2022\nTAGS: a b\nIMPORTANCE: 6");
         assert_eq!(r.facts.len(), 2);
         assert!(r.facts[0].contains("7 May 2023"));
         // Other fields still parse around the block.

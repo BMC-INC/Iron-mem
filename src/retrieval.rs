@@ -1020,9 +1020,8 @@ async fn temporal_event_ids_for_query(
 }
 
 /// Hybrid search: fuse keyword (FTS), semantic (vector), temporal (event_time),
-/// temporal graph, and entity (proper-noun index) signals via RRF. With none of
-/// the auxiliary signals present this returns the exact FTS ordering,
-/// reproducing legacy behavior.
+/// temporal graph, and entity (proper-noun index) signals via RRF. Tool activity
+/// can fill spare slots, including when an exact term only occurs in a source.
 pub async fn hybrid_search(
     db: &Database,
     embedder: Option<&dyn Embedder>,
@@ -1052,6 +1051,9 @@ pub async fn hybrid_search_in_namespace(
     query: &str,
     limit: usize,
 ) -> Result<Vec<Memory>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     // Candidate pool: pull more than `limit` per signal so the narrative-reserve
     // quota below has narratives to choose from even when facts dominate ranking.
     // (W1.2) 5×/floor-50: the LLM-free recall@N curve showed gold sitting in pool
@@ -1229,7 +1231,25 @@ pub async fn hybrid_search_in_namespace(
     // ids when the query names an entity present as an edge source or target.
     // Unlike the disabled entity signal, graph ids are relation-ranked before
     // fusion so specific relationship questions beat generic recency.
-    let graph_ids = if route == QueryRoute::Temporal {
+    let topic = query.trim().to_ascii_lowercase();
+    let topic_has_text_matches = !topic.is_empty()
+        && topic.chars().all(char::is_alphanumeric)
+        && fts
+            .iter()
+            .filter(|memory| {
+                !crate::activity::is_source_summary(&memory.summary)
+                    && (memory.summary.to_ascii_lowercase().contains(&topic)
+                        || memory
+                            .tags
+                            .as_deref()
+                            .is_some_and(|tags| tags.to_ascii_lowercase().contains(&topic)))
+            })
+            .take(limit)
+            .count()
+            == limit;
+    // A bare topic has no relation to rank against. Expand from the graph only
+    // when text recall cannot fill the results with substantive matches.
+    let graph_ids = if route == QueryRoute::Temporal || topic_has_text_matches {
         Vec::new()
     } else {
         graph_ids_for_query(backend.as_ref(), project, query, pool).await?
@@ -1240,7 +1260,7 @@ pub async fn hybrid_search_in_namespace(
     // and open-domain semantic-biased without paying a classify-LLM call.
     let fts_ids: Vec<i64> = fts.iter().map(|m| m.id).collect();
     let lexical_floor_ids = lexical_source_fact_floor_ids(db, query, &fts, limit).await?;
-    let by_id: HashMap<i64, Memory> = fts.into_iter().map(|m| (m.id, m)).collect();
+    let mut by_id: HashMap<i64, Memory> = fts.into_iter().map(|m| (m.id, m)).collect();
 
     let weights = FusionWeights::for_query(
         query,
@@ -1303,19 +1323,31 @@ pub async fn hybrid_search_in_namespace(
     // reachable on demand via the governance/edge APIs (see exclude_derived).
     let candidates = exclude_derived(db, candidates).await?;
 
-    // Source-fact retention floor, then narrative-reserve quota, then materialize
-    // in rank order (reusing FTS rows). The floor protects strong exact lexical
-    // evidence from route-fusion demotion without disabling route fusion.
-    let candidates = promote_source_fact_floor(&candidates, &lexical_floor_ids, limit);
-    let chosen = reserve_narrative_slots(db, &candidates, limit).await?;
-    let mut out = Vec::with_capacity(chosen.len());
-    for id in chosen {
-        if let Some(m) = by_id.get(&id) {
-            out.push(m.clone());
-        } else if let Some(m) = backend.get_memory(namespace, id).await? {
-            out.push(m);
-        }
+    // Vector, graph and chunk recall can bring source activity back into the
+    // candidate pool. Apply the same ordering before reserving narrative slots.
+    let missing: Vec<i64> = candidates
+        .iter()
+        .copied()
+        .filter(|id| !by_id.contains_key(id))
+        .collect();
+    for memory in db::memories_by_ids_in_namespace(db, &missing, namespace).await? {
+        by_id.insert(memory.id, memory);
     }
+    let (substantive, sources): (Vec<i64>, Vec<i64>) = candidates
+        .into_iter()
+        .filter(|id| {
+            by_id
+                .get(id)
+                .is_some_and(|memory| project.is_none_or(|project| memory.project == project))
+        })
+        .partition(|id| !crate::activity::is_source_summary(&by_id[id].summary));
+    let substantive = promote_source_fact_floor(&substantive, &lexical_floor_ids, limit);
+    let mut chosen = reserve_narrative_slots(db, &substantive, limit).await?;
+    chosen.extend(sources.into_iter().take(limit - chosen.len()));
+    let mut out: Vec<Memory> = chosen
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect();
 
     // Abstention guard: drop results that share too little of the query's
     // salient vocabulary. An empty result lets callers answer "I don't know"
@@ -1560,7 +1592,8 @@ async fn lexical_source_fact_floor_ids(
         return Ok(Vec::new());
     }
     let query_terms = temporal_event_terms(query);
-    if query_terms.is_empty() {
+    // A single topic name gives too little evidence to override lexical rank.
+    if query_terms.is_empty() || query.split_whitespace().count() == 1 {
         return Ok(Vec::new());
     }
     let ids: Vec<i64> = fts.iter().map(|m| m.id).collect();
@@ -1571,7 +1604,8 @@ async fn lexical_source_fact_floor_ids(
         if matches!(kind, Some("inference")) {
             continue;
         }
-        if is_synthesized_or_derived(memory) {
+        if is_synthesized_or_derived(memory) || crate::activity::is_source_summary(&memory.summary)
+        {
             continue;
         }
         let is_fact = matches!(kind, Some("fact"));
@@ -3363,6 +3397,94 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].id, 1);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn exec_layer_search_prioritizes_decisions_over_tool_activity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::new(&dir.path().join("recall.db").to_string_lossy()).await?;
+        db.migrate().await?;
+        let project = "/tmp/execlayer-kernel";
+        let session = create_session(&db, project).await?;
+        let decision = insert_memory(
+            &db,
+            project,
+            &session,
+            "ExecLayer decided to require signed receipts for production approvals.",
+            Some("decision"),
+        )
+        .await?;
+        let fact = insert_memory(
+            &db,
+            project,
+            &session,
+            "ExecLayer verifies the receipt signature before executing an approved action.",
+            Some("fact"),
+        )
+        .await?;
+        db::set_memory_scope_kind(&db, fact, "project", "fact").await?;
+        let incidental = insert_memory(
+            &db,
+            project,
+            &session,
+            "A QA run entered the name ExecLayer as sample input for a keyword search demo.",
+            None,
+        )
+        .await?;
+        db::insert_memory_edge(
+            &db,
+            &NewMemoryEdge {
+                project: project.into(),
+                memory_id: incidental,
+                source: "ExecLayer".into(),
+                relation: "used_as".into(),
+                target: "sample input for a search demo".into(),
+                valid_from: None,
+                valid_until: None,
+                confidence: 1.0,
+            },
+        )
+        .await?;
+        let legacy_archive = insert_memory(
+            &db, project, &session,
+            "Local session archive (1 observations)\n## Bash\ninput: ls /tmp/execlayer/unique-audit-dir\noutput: execlayer execlayer",
+            Some("local-compression session-archive"),
+        ).await?;
+        let merged = insert_memory(
+            &db, project, &session,
+            "Consolidated fact memory from 2 overlapping fragments:\n- The user executed the command `ls /tmp/execlayer` to list files.\n- The user executed the command `ls /tmp/execlayer/api` to examine directories.",
+            Some("reflection consolidated"),
+        ).await?;
+        db::set_memory_scope_kind(&db, merged, "project", "fact").await?;
+        for i in 0..60 {
+            let raw = insert_memory(
+                &db,
+                project,
+                &session,
+                &format!("Modified `/tmp/execlayer/src/file-{i}.rs` during the session."),
+                Some("fact"),
+            )
+            .await?;
+            db::set_memory_scope_kind(&db, raw, "project", "fact").await?;
+        }
+
+        for hits in [
+            db::search_memories(&db, project, "ExecLayer", 3).await?,
+            db::search_all_memories(&db, "ExecLayer", 3).await?,
+            hybrid_search(&db, None, &SqliteVecStore, None, "ExecLayer", 3).await?,
+        ] {
+            assert_eq!(hits.len(), 3);
+            assert!(hits[..2].iter().any(|memory| memory.id == decision));
+            assert!(hits[..2].iter().any(|memory| memory.id == fact));
+            assert_eq!(hits[2].id, incidental);
+        }
+        let fallback =
+            hybrid_search(&db, None, &SqliteVecStore, None, "unique-audit-dir", 1).await?;
+        assert_eq!(
+            fallback.first().map(|memory| memory.id),
+            Some(legacy_archive)
+        );
+        Ok(())
     }
 
     #[tokio::test]

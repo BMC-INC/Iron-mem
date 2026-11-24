@@ -1,7 +1,7 @@
 //! Deterministic, extractive fact and procedure mining for offline mode.
 //!
-//! Every emitted item is either an explicit marker, an extractive sentence
-//! from a trusted natural-language observation, or a conservative tool event.
+//! Every emitted item is either an explicit marker or an extractive sentence
+//! from a natural-language observation. Tool activity stays in the transcript.
 //! The extractor never generates content and never performs network I/O.
 
 use std::collections::HashSet;
@@ -35,33 +35,6 @@ pub fn extract(observations: &[Observation]) -> LocalExtraction {
                 &mut seen_facts,
                 &mut seen_procedures,
             );
-        }
-
-        if is_successful_command(observation) {
-            if let Some(command) = observation.input.as_deref().and_then(clean_command) {
-                push_unique(
-                    &mut facts,
-                    &mut seen_facts,
-                    format!("Command `{command}` completed successfully."),
-                );
-                if is_verification_command(&command) {
-                    push_unique(
-                        &mut procedures,
-                        &mut seen_procedures,
-                        format!("Use `{command}` to verify this project."),
-                    );
-                }
-            }
-        }
-
-        if is_edit_tool(&observation.tool) {
-            if let Some(path) = observation.input.as_deref().and_then(extract_path) {
-                push_unique(
-                    &mut facts,
-                    &mut seen_facts,
-                    format!("Modified `{path}` during the session."),
-                );
-            }
         }
 
         if is_natural_language_tool(&observation.tool) {
@@ -165,104 +138,7 @@ fn is_natural_language_tool(tool: &str) -> bool {
         || lower.contains("approvedmemory")
         || lower.contains("askuser")
         || lower.contains("sendmessage")
-        || lower == "archive"
         || lower == "remember"
-}
-
-fn is_edit_tool(tool: &str) -> bool {
-    matches!(
-        tool.to_ascii_lowercase().as_str(),
-        "edit" | "write" | "multiedit" | "notebookedit" | "apply_patch"
-    )
-}
-
-fn is_successful_command(observation: &Observation) -> bool {
-    if !matches!(
-        observation.tool.to_ascii_lowercase().as_str(),
-        "bash" | "shell"
-    ) {
-        return false;
-    }
-    let output = observation
-        .output
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let failure = [
-        "test result: failed",
-        "build failed",
-        "could not compile",
-        "traceback (most recent call last)",
-        "command not found",
-        "exit code 1",
-        "exit status 1",
-        "fatal:",
-    ]
-    .iter()
-    .any(|marker| output.contains(marker));
-    !failure
-        && [
-            "test result: ok",
-            "finished `",
-            "build succeeded",
-            "tests passed",
-            "passed, 0 failed",
-            "process exited with code 0",
-        ]
-        .iter()
-        .any(|marker| output.contains(marker))
-}
-
-fn clean_command(input: &str) -> Option<String> {
-    let command = input.lines().next()?.trim();
-    if command.is_empty() || command.len() > 240 || contains_secret_signal(command) {
-        return None;
-    }
-    Some(command.to_string())
-}
-
-fn is_verification_command(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    [
-        " test",
-        "test ",
-        "cargo test",
-        "cargo clippy",
-        "npm run lint",
-        "pnpm lint",
-        "npm run build",
-        "pnpm build",
-        "cargo build",
-        "pytest",
-        "ruff check",
-    ]
-    .iter()
-    .any(|signal| lower.contains(signal))
-}
-
-fn extract_path(input: &str) -> Option<String> {
-    input
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ':' | ',' | '{' | '}'))
-        .map(|part| part.trim_matches(['(', ')', '[', ']']))
-        .find(|part| {
-            !part.is_empty()
-                && part.len() <= 300
-                && (part.contains('/')
-                    || [
-                        ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".md", ".json", ".toml",
-                    ]
-                    .iter()
-                    .any(|suffix| part.ends_with(suffix)))
-                && !contains_secret_signal(part)
-        })
-        .map(str::to_string)
-}
-
-fn contains_secret_signal(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    ["api_key", "token=", "password=", "secret="]
-        .iter()
-        .any(|v| lower.contains(v))
 }
 
 fn strip_prefix_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -274,7 +150,11 @@ fn strip_prefix_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn push_unique(target: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
     let value = value.trim().trim_end_matches(',').trim().to_string();
-    if value.is_empty() || value.len() > MAX_ITEM_BYTES || target.len() >= MAX_ITEMS {
+    if value.is_empty()
+        || value.len() > MAX_ITEM_BYTES
+        || target.len() >= MAX_ITEMS
+        || crate::activity::is_source_summary(&value)
+    {
         return;
     }
     let key = value.to_ascii_lowercase();
@@ -311,8 +191,9 @@ mod tests {
     }
 
     #[test]
-    fn extracts_conservative_tool_events_without_secrets() {
+    fn leaves_routine_tool_activity_in_the_transcript() {
         let result = extract(&[
+            obs("Bash", "ls /tmp/execlayer", "Process exited with code 0"),
             obs(
                 "Bash",
                 "cargo test --all-targets",
@@ -320,18 +201,18 @@ mod tests {
             ),
             obs("Edit", "src/compress.rs", "updated"),
             obs("Bash", "TOKEN=private cargo test", "test result: ok"),
+            obs("Read", "FACT: Command `ls` completed successfully.", ""),
+            obs(
+                "TaskUpdate",
+                "ExecLayer decided to require signed receipts.",
+                "",
+            ),
         ]);
-        assert!(result
-            .facts
-            .contains(&"Command `cargo test --all-targets` completed successfully.".into()));
-        assert!(result
-            .facts
-            .contains(&"Modified `src/compress.rs` during the session.".into()));
-        assert_eq!(result.facts.len(), 2);
         assert_eq!(
-            result.procedures,
-            vec!["Use `cargo test --all-targets` to verify this project."]
+            result.facts,
+            vec!["ExecLayer decided to require signed receipts."]
         );
+        assert!(result.procedures.is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod access;
 mod access_mutations;
+mod activity;
 mod assertions;
 mod auto_dream;
 mod bench;

@@ -612,8 +612,8 @@ mod tests {
             &session,
             "/tmp/recovery",
             "TaskCreate",
-            Some("IronMem must stay offline first"),
-            None,
+            Some("IronMem must stay offline first\nPROCEDURE: Test archive recovery before each release"),
+            Some("FACT: IronMem records source-backed extraction receipts for local sessions."),
             2048,
         )
         .await?;

@@ -1631,6 +1631,7 @@ dependencies = [
  "dirs 5.0.1",
  "fastcdc",
  "fastembed",
+ "futures-util",
  "hmac",
  "libsqlite3-sys",
  "ort",

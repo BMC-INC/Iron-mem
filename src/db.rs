@@ -1,6 +1,7 @@
 use crate::sqlx;
 use anyhow::Result;
 use chrono::Utc;
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::any::AnyPoolOptions;
 use sqlx::{AnyPool, Row};
@@ -2384,64 +2385,7 @@ pub async fn search_memories_in_namespace(
     query: &str,
     limit: i64,
 ) -> Result<Vec<Memory>> {
-    // FTS5 needs sanitizing; Postgres plainto_tsquery already parses safely.
-    let match_query = match db.backend {
-        Backend::Sqlite => fts5_match_query(query),
-        Backend::Postgres => query.to_string(),
-    };
-    if matches!(db.backend, Backend::Sqlite) && match_query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let namespace = normalize_namespace(namespace);
-    let now = Utc::now().timestamp();
-    let query_str = match db.backend {
-        Backend::Sqlite => {
-            "SELECT memories.rowid as id, memories.project, memories.session_id, memories.summary, memories.tags, memories.created_at
-             FROM memories
-             LEFT JOIN memory_meta mm ON mm.memory_id = memories.rowid
-             WHERE memories MATCH $1
-               AND memories.project = $2
-               AND COALESCE(mm.namespace, 'local') = $3
-               AND mm.tombstoned_at IS NULL
-               AND (mm.expires_at IS NULL OR mm.expires_at > $4)
-             ORDER BY bm25(memories), memories.created_at DESC, memories.rowid DESC LIMIT $5"
-        }
-        Backend::Postgres => {
-            "SELECT m.id, m.project, m.session_id, m.summary, m.tags, m.created_at
-             FROM memories m
-             LEFT JOIN memory_meta mm ON mm.memory_id = m.id
-             WHERE m.search_vector @@ plainto_tsquery($1)
-               AND m.project = $2
-               AND COALESCE(mm.namespace, 'local') = $3
-               AND mm.tombstoned_at IS NULL
-               AND (mm.expires_at IS NULL OR mm.expires_at > $4)
-             ORDER BY ts_rank(m.search_vector, plainto_tsquery($1)) DESC,
-                      m.created_at DESC,
-                      m.id DESC
-             LIMIT $5"
-        }
-    };
-
-    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(query_str)
-        .bind(match_query)
-        .bind(project)
-        .bind(namespace)
-        .bind(now)
-        .bind(limit)
-        .fetch_all(&db.pool)
-        .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r: sqlx::any::AnyRow| Memory {
-            id: r.get("id"),
-            project: r.get("project"),
-            session_id: r.get("session_id"),
-            summary: r.get("summary"),
-            tags: r.try_get("tags").ok().flatten(),
-            created_at: r.get("created_at"),
-        })
-        .collect())
+    search_text_in_namespace(db, namespace, Some(project), query, limit).await
 }
 
 #[allow(dead_code)]
@@ -2455,6 +2399,21 @@ pub async fn search_all_memories_in_namespace(
     query: &str,
     limit: i64,
 ) -> Result<Vec<Memory>> {
+    search_text_in_namespace(db, namespace, None, query, limit).await
+}
+
+async fn search_text_in_namespace(
+    db: &Database,
+    namespace: &str,
+    project: Option<&str>,
+    query: &str,
+    limit: i64,
+) -> Result<Vec<Memory>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let limit = limit as usize;
+    // FTS5 needs sanitizing; Postgres plainto_tsquery already parses safely.
     let match_query = match db.backend {
         Backend::Sqlite => fts5_match_query(query),
         Backend::Postgres => query.to_string(),
@@ -2466,49 +2425,66 @@ pub async fn search_all_memories_in_namespace(
     let now = Utc::now().timestamp();
     let query_str = match db.backend {
         Backend::Sqlite => {
+            // Project paths and session IDs remain discoverable, but matches in
+            // summaries and subject tags determine lexical relevance.
             "SELECT memories.rowid as id, memories.project, memories.session_id, memories.summary, memories.tags, memories.created_at
              FROM memories
              LEFT JOIN memory_meta mm ON mm.memory_id = memories.rowid
              WHERE memories MATCH $1
-               AND COALESCE(mm.namespace, 'local') = $2
+               AND ($2 IS NULL OR memories.project = $2)
+               AND COALESCE(mm.namespace, 'local') = $3
                AND mm.tombstoned_at IS NULL
-               AND (mm.expires_at IS NULL OR mm.expires_at > $3)
-             ORDER BY bm25(memories), memories.created_at DESC, memories.rowid DESC LIMIT $4"
+               AND (mm.expires_at IS NULL OR mm.expires_at > $4)
+             ORDER BY bm25(memories, 0.0, 0.0, 1.0, 2.0), memories.created_at DESC, memories.rowid DESC"
         }
         Backend::Postgres => {
             "SELECT m.id, m.project, m.session_id, m.summary, m.tags, m.created_at
              FROM memories m
              LEFT JOIN memory_meta mm ON mm.memory_id = m.id
              WHERE m.search_vector @@ plainto_tsquery($1)
-               AND COALESCE(mm.namespace, 'local') = $2
+               AND (CAST($2 AS TEXT) IS NULL OR m.project = $2)
+               AND COALESCE(mm.namespace, 'local') = $3
                AND mm.tombstoned_at IS NULL
-               AND (mm.expires_at IS NULL OR mm.expires_at > $3)
+               AND (mm.expires_at IS NULL OR mm.expires_at > $4)
              ORDER BY ts_rank(m.search_vector, plainto_tsquery($1)) DESC,
                       m.created_at DESC,
-                      m.id DESC
-             LIMIT $4"
+                      m.id DESC"
         }
     };
 
-    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(query_str)
+    let mut rows = sqlx::query(query_str)
         .bind(match_query)
+        .bind(project)
         .bind(namespace)
         .bind(now)
-        .bind(limit)
-        .fetch_all(&db.pool)
-        .await?;
+        .fetch(&db.pool);
 
-    Ok(rows
-        .into_iter()
-        .map(|r: sqlx::any::AnyRow| Memory {
+    // Skip past legacy tool activity before limiting recall. A fixed-size
+    // window could still be full of logs even if useful matches rank nearby.
+    let mut memories = Vec::new();
+    let mut sources = Vec::new();
+    while let Some(r) = rows.try_next().await? {
+        let memory = Memory {
             id: r.get("id"),
             project: r.get("project"),
             session_id: r.get("session_id"),
             summary: r.get("summary"),
             tags: r.try_get("tags").ok().flatten(),
             created_at: r.get("created_at"),
-        })
-        .collect())
+        };
+        if crate::activity::is_source_summary(&memory.summary) {
+            if sources.len() < limit {
+                sources.push(memory);
+            }
+        } else {
+            memories.push(memory);
+            if memories.len() == limit {
+                return Ok(memories);
+            }
+        }
+    }
+    memories.extend(sources.into_iter().take(limit - memories.len()));
+    Ok(memories)
 }
 
 pub async fn list_projects(db: &Database, limit: i64) -> Result<Vec<ProjectSummary>> {

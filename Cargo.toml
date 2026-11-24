@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }
+futures-util = { version = "0.3", default-features = false }
 
 # HTTP server
 axum = { version = "0.8", features = ["json"] }

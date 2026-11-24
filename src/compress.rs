@@ -1522,6 +1522,7 @@ mod tests {
             input: Some("cargo test".to_string()),
             output: Some(
                 "test result: ok\n\
+                 FACT: IronMem records extraction receipts for local sessions.\n\
                  RELATION: Run:proof-1 | completed_for | Project:operator-os\n\
                  RELATION: Project:operator-os | part_of | Repository:BMC-INC/operator-os"
                     .to_string(),
@@ -1539,12 +1540,13 @@ mod tests {
         // session's context window.
         assert!(result.summary.contains("1 observation,"));
         assert!(result.summary.contains("shell x1"));
-        assert!(result.summary.contains("cargo test"));
+        assert!(result.summary.contains("extraction receipts"));
+        assert!(!result.summary.contains("cargo test"));
         assert!(result.summary.contains("retrieve_original"));
         assert!(!result.summary.contains("test result: ok"));
         assert_eq!(
             result.facts,
-            vec!["Command `cargo test` completed successfully."]
+            vec!["IronMem records extraction receipts for local sessions."]
         );
         assert_eq!(result.relations.len(), 2);
         assert_eq!(result.relations[0].source, "Run:proof-1");
@@ -1675,7 +1677,8 @@ mod tests {
         let memory_id = run(&db, None, &store, &cfg, &session).await.unwrap();
 
         let saved = db::get_memory_by_id(&db, memory_id).await.unwrap().unwrap();
-        assert!(saved.summary.contains("cargo test"));
+        assert!(saved.summary.contains("Local session archive"));
+        assert!(!saved.summary.contains("cargo test"));
         assert!(
             db::get_session(&db, &session)
                 .await
@@ -1683,10 +1686,12 @@ mod tests {
                 .unwrap()
                 .compressed
         );
-        assert!(db::get_memory_session_blob(&db, memory_id)
+        let hash = db::get_memory_session_blob(&db, memory_id)
             .await
             .unwrap()
-            .is_some());
+            .unwrap();
+        let source = crate::ccr::load_blob(&db, &hash).await.unwrap();
+        assert!(String::from_utf8(source).unwrap().contains("cargo test"));
         let _ = std::fs::remove_file(path);
     }
 }
