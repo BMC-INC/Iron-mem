@@ -133,6 +133,40 @@ test("proxies Streamable HTTP while stripping credentials", async () => {
   assert.equal(response.headers.has("set-cookie"), false);
 });
 
+test("preserves the standard headers required by modern MCP requests", async () => {
+  let forwarded;
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "retrieve_original", arguments: { memory_id: 60218 } },
+  });
+  const env = fakeEnvironment(async (_url, { headers }) => {
+    forwarded = headers;
+    return new Response("{}");
+  });
+
+  const response = await handleRequest(
+    new Request("https://ironmem.example.workers.dev/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "mcp-protocol-version": "2026-07-28",
+        "mcp-method": "tools/call",
+        "mcp-name": "retrieve_original",
+      },
+      body,
+    }),
+    env,
+    authenticatedContext(),
+  );
+
+  assert.equal(response.status, 200);
+  assert.equal(forwarded.get("mcp-protocol-version"), "2026-07-28");
+  assert.equal(forwarded.get("mcp-method"), "tools/call");
+  assert.equal(forwarded.get("mcp-name"), "retrieve_original");
+});
+
 test("returns a generic error when the private origin is down", async () => {
   const env = fakeEnvironment(async () => {
     throw new Error("private network details must not escape");
