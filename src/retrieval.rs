@@ -1232,24 +1232,32 @@ pub async fn hybrid_search_in_namespace(
     // Unlike the disabled entity signal, graph ids are relation-ranked before
     // fusion so specific relationship questions beat generic recency.
     let topic = query.trim().to_ascii_lowercase();
-    let topic_has_text_matches = !topic.is_empty()
-        && topic.chars().all(char::is_alphanumeric)
-        && fts
-            .iter()
-            .filter(|memory| {
-                !crate::activity::is_source_summary(&memory.summary)
-                    && (memory.summary.to_ascii_lowercase().contains(&topic)
+    let literal_topic_ids: HashSet<i64> =
+        if !topic.is_empty() && topic.chars().all(char::is_alphanumeric) {
+            fts.iter()
+                .filter(|memory| {
+                    memory.summary.to_ascii_lowercase().contains(&topic)
                         || memory
                             .tags
                             .as_deref()
-                            .is_some_and(|tags| tags.to_ascii_lowercase().contains(&topic)))
-            })
-            .take(limit)
-            .count()
-            == limit;
+                            .is_some_and(|tags| tags.to_ascii_lowercase().contains(&topic))
+                })
+                .map(|memory| memory.id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+    let substantive_topic_count = fts
+        .iter()
+        .filter(|memory| {
+            literal_topic_ids.contains(&memory.id)
+                && !crate::activity::is_source_summary(&memory.summary)
+        })
+        .take(limit)
+        .count();
     // A bare topic has no relation to rank against. Expand from the graph only
     // when text recall cannot fill the results with substantive matches.
-    let graph_ids = if route == QueryRoute::Temporal || topic_has_text_matches {
+    let graph_ids = if route == QueryRoute::Temporal || substantive_topic_count == limit {
         Vec::new()
     } else {
         graph_ids_for_query(backend.as_ref(), project, query, pool).await?
@@ -1341,9 +1349,19 @@ pub async fn hybrid_search_in_namespace(
                 .is_some_and(|memory| project.is_none_or(|project| memory.project == project))
         })
         .partition(|id| !crate::activity::is_source_summary(&by_id[id].summary));
-    let substantive = promote_source_fact_floor(&substantive, &lexical_floor_ids, limit);
-    let mut chosen = reserve_narrative_slots(db, &substantive, limit).await?;
-    chosen.extend(sources.into_iter().take(limit - chosen.len()));
+    // If the only literal evidence for a bare term is a source record, surface
+    // that evidence before semantic neighbors. Exact-topic decisions and facts
+    // keep the usual priority over tool activity.
+    let (topic_sources, other_sources): (Vec<i64>, Vec<i64>) = sources
+        .into_iter()
+        .partition(|id| substantive_topic_count == 0 && literal_topic_ids.contains(id));
+    let mut chosen: Vec<i64> = topic_sources.into_iter().take(limit).collect();
+    let remaining = limit - chosen.len();
+    if remaining > 0 {
+        let substantive = promote_source_fact_floor(&substantive, &lexical_floor_ids, remaining);
+        chosen.extend(reserve_narrative_slots(db, &substantive, remaining).await?);
+        chosen.extend(other_sources.into_iter().take(limit - chosen.len()));
+    }
     let mut out: Vec<Memory> = chosen
         .into_iter()
         .filter_map(|id| by_id.remove(&id))
@@ -3385,6 +3403,57 @@ mod tests {
             .unwrap();
         assert!(res.iter().any(|m| m.id == 3), "semantic hit should appear");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_keeps_literal_topic_evidence_above_unrelated_semantic_neighbors(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::new(&dir.path().join("recall.db").to_string_lossy()).await?;
+        db.migrate().await?;
+        db.ensure_ann(8).await?;
+        let project = "/tmp/scan-project";
+        let session = create_session(&db, project).await?;
+        let source = insert_memory(
+            &db,
+            project,
+            &session,
+            "Modified `rules/outpatient_mri.json` during the session.",
+            None,
+        )
+        .await?;
+        let neighbor = insert_memory(
+            &db,
+            project,
+            &session,
+            "The governance PDF embeds its fonts.",
+            None,
+        )
+        .await?;
+        let embedder = FakeEmbedder::new(8);
+        let store = SqliteVecStore;
+        let query_vector = embedder.embed(&["MRI".to_string()]).await?.remove(0);
+        store
+            .upsert(&db, neighbor, embedder.id(), embedder.dim(), &query_vector)
+            .await?;
+
+        let hits = hybrid_search(&db, Some(&embedder), &store, Some(project), "MRI", 1).await?;
+        assert_eq!(hits[0].id, source);
+
+        let decision = insert_memory(
+            &db,
+            project,
+            &session,
+            "MRI requests require a signed clinical note.",
+            Some("decision"),
+        )
+        .await?;
+        store
+            .upsert(&db, decision, embedder.id(), embedder.dim(), &query_vector)
+            .await?;
+        let hits = hybrid_search(&db, Some(&embedder), &store, Some(project), "MRI", 1).await?;
+        assert_eq!(hits[0].id, decision);
+        Ok(())
     }
 
     #[tokio::test]
