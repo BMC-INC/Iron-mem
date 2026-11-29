@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }
+futures-util = { version = "0.3", default-features = false }
 
 # HTTP server
 axum = { version = "0.8", features = ["json"] }
@@ -57,6 +58,7 @@ fastcdc = "=4.0.1"
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
+jsonwebtoken = { version = "9.3.1", default-features = false }
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 

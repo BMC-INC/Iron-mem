@@ -76,13 +76,17 @@ fn proposal_summary(kind: &str, group: &[Memory]) -> String {
 }
 
 fn find_groups(memories: &[Memory]) -> Vec<Vec<Memory>> {
+    let memories: Vec<&Memory> = memories
+        .iter()
+        .filter(|memory| !crate::activity::is_source_summary(&memory.summary))
+        .collect();
     let mut by_signature: BTreeMap<String, Vec<Memory>> = BTreeMap::new();
     let normalized: HashMap<i64, Vec<String>> = memories
         .iter()
         .map(|m| (m.id, normalize(&m.summary)))
         .collect();
 
-    for m in memories {
+    for &m in &memories {
         let terms = normalized.get(&m.id).cloned().unwrap_or_default();
         let signature = terms.iter().take(8).cloned().collect::<Vec<_>>().join(" ");
         if !signature.is_empty() {
@@ -472,5 +476,25 @@ mod tests {
             created_at: 2,
         };
         assert_eq!(find_groups(&[a, b]).len(), 1);
+    }
+
+    #[test]
+    fn does_not_consolidate_tool_activity_as_facts() {
+        let memories: Vec<_> = [
+            "The user executed the command `ls /tmp/execlayer` to list files in the project root.",
+            "The user executed the command `ls /tmp/execlayer/api` to list files in the project.",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, summary)| Memory {
+            id: id as i64,
+            project: "p".into(),
+            session_id: "s".into(),
+            summary: summary.into(),
+            tags: Some("fact".into()),
+            created_at: 1,
+        })
+        .collect();
+        assert!(find_groups(&memories).is_empty());
     }
 }

@@ -1,7 +1,7 @@
 use crate::sqlx;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{TimeZone, Utc};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::db::Memory;
 
@@ -106,11 +106,15 @@ pub fn render_memories(memories: &[Memory], budget: usize) -> (String, Injection
 /// Replace in the same directory so readers see either complete version.
 #[cfg(test)]
 pub fn write_ironmem_file(project_root: &str, memories: &[Memory]) -> Result<InjectionReport> {
-    write_ironmem_file_with_budget(project_root, memories, IRONMEM_FILE_MAX_BYTES)
+    write_ironmem_file_with_budget(
+        &Path::new(project_root).join("IRONMEM.md"),
+        memories,
+        IRONMEM_FILE_MAX_BYTES,
+    )
 }
 
 fn write_ironmem_file_with_budget(
-    project_root: &str,
+    path: &Path,
     memories: &[Memory],
     budget: usize,
 ) -> Result<InjectionReport> {
@@ -119,21 +123,98 @@ fn write_ironmem_file_with_budget(
         "injection budget exceeds production ceiling"
     );
     use std::io::Write;
-    let path = Path::new(project_root).join("IRONMEM.md");
     let (text, report) = render_memories(memories, budget);
     if text.is_empty() {
-        match std::fs::remove_file(&path) {
+        match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
     } else {
-        let mut temp = tempfile::NamedTempFile::new_in(project_root)?;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(path.parent().context("missing context directory")?)?;
         temp.write_all(text.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist(&path)?;
+        temp.persist(path)?;
     }
     Ok(report)
+}
+
+/// launchd cannot reopen macOS privacy-protected project directories. The
+/// foreground injector publishes a link there, while mutations revoke the
+/// registered bytes under the same user's private IronMem directory.
+fn managed_context_path(project: &str) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let home = dirs::home_dir().context("missing home directory for generated context")?;
+    Ok(home
+        .join(".ironmem/generated-context")
+        .join(format!("{:x}.md", Sha256::digest(project.as_bytes()))))
+}
+
+#[cfg(target_os = "macos")]
+fn needs_managed_context(project: &str) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let Ok(root) = Path::new(project).canonicalize() else {
+        return false;
+    };
+    ["Documents", "Desktop", "Downloads"]
+        .iter()
+        .any(|name| root.starts_with(home.join(name)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn needs_managed_context(_: &str) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_context_link(path: &Path, target: &Path, registered_hash: Option<&str>) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder
+        .recursive(true)
+        .mode(0o700)
+        .create(target.parent().context("missing cache directory")?)?;
+    // A user may edit the backing file through the project link. Preserve it
+    // even after the previous invalidation relinquished its registration.
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            anyhow::ensure!(meta.is_file(), "preserving replaced context cache entry");
+            let hash = format!("{:x}", Sha256::digest(std::fs::read(target)?));
+            anyhow::ensure!(
+                registered_hash == Some(hash.as_str()),
+                "preserving edited cached context"
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            anyhow::ensure!(
+                std::fs::read_link(path)? == target,
+                "preserving a different project context link"
+            );
+            return Ok(());
+        }
+        Ok(_) => {
+            let hash = format!("{:x}", Sha256::digest(std::fs::read(path)?));
+            anyhow::ensure!(
+                registered_hash == Some(hash.as_str()),
+                "preserving unregistered or edited project context"
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let temp = tempfile::tempdir_in(path.parent().context("missing project directory")?)?;
+    let link = temp.path().join("context");
+    std::os::unix::fs::symlink(target, &link)?;
+    std::fs::rename(link, path)?;
+    Ok(())
 }
 
 /// Shared CLI/MCP delivery boundary: only successful inclusions earn events.
@@ -177,7 +258,24 @@ pub async fn inject_with_budget(
         }
     }
     ensure_claude_md_import(project)?;
-    let mut report = write_ironmem_file_with_budget(project, memories, budget)?;
+    let project_path = Path::new(project).join("IRONMEM.md");
+    let managed = needs_managed_context(project);
+    let path = if managed {
+        managed_context_path(project)?
+    } else {
+        project_path.clone()
+    };
+    #[cfg(target_os = "macos")]
+    if managed {
+        let registered = sqlx::query_scalar::<_, String>(
+            "SELECT content_hash FROM generated_context_files WHERE project=$1",
+        )
+        .bind(project)
+        .fetch_optional(&mut *tx)
+        .await?;
+        prepare_context_link(&project_path, &path, registered.as_deref())?;
+    }
+    let mut report = write_ironmem_file_with_budget(&path, memories, budget)?;
     // Register only our rendered bytes, never a concurrently edited file.
     use sha2::{Digest, Sha256};
     let expected_hash = format!(
@@ -187,12 +285,19 @@ pub async fn inject_with_budget(
     let registration: Result<()> = async {
         if report.bytes > 0 {
             sqlx::query("INSERT INTO generated_context_files(project,content_hash,dirty) VALUES($1,$2,0) ON CONFLICT(project) DO UPDATE SET content_hash=excluded.content_hash,dirty=0").bind(project).bind(&expected_hash).execute(&mut *tx).await?;
+            if managed {
+                sqlx::query("INSERT INTO managed_context_files(project) VALUES($1) ON CONFLICT(project) DO NOTHING")
+                    .bind(project).execute(&mut *tx).await?;
+            } else {
+                sqlx::query("DELETE FROM managed_context_files WHERE project=$1").bind(project).execute(&mut *tx).await?;
+            }
+        } else {
+            sqlx::query("DELETE FROM generated_context_files WHERE project=$1").bind(project).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(())
     }.await;
     if let Err(error) = registration {
-        let path = Path::new(project).join("IRONMEM.md");
         if let Ok(bytes) = std::fs::read(&path) {
             if format!("{:x}", Sha256::digest(&bytes)) == expected_hash {
                 if let Err(cleanup) = std::fs::remove_file(&path) {
@@ -280,25 +385,33 @@ pub async fn invalidate_generated_files(db: &crate::db::Database) -> Result<()> 
         return Ok(());
     }
     let mut tx = crate::db::begin_write(db).await?;
-    let rows =
-        sqlx::query("SELECT project,content_hash,dirty FROM generated_context_files WHERE dirty>0")
-            .fetch_all(&mut *tx)
-            .await?;
+    let rows = sqlx::query("SELECT g.project,g.content_hash,g.dirty,CASE WHEN m.project IS NULL THEN 0 ELSE 1 END AS managed FROM generated_context_files g LEFT JOIN managed_context_files m ON m.project=g.project WHERE g.dirty>0")
+        .fetch_all(&mut *tx).await?;
+    let mut failures = Vec::new();
     for row in rows {
         let project: String = row.get("project");
         let hash: String = row.get("content_hash");
         let generation: i64 = row.get("dirty");
-        let path = Path::new(&project).join("IRONMEM.md");
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                if format!("{:x}", Sha256::digest(&bytes)) == hash {
-                    std::fs::remove_file(&path)?;
-                } else {
-                    tracing::warn!(%project,"Generated context was edited; preserved user file after invalidation");
-                }
+        let path = if row.get::<i64, _>("managed") != 0 {
+            managed_context_path(&project)?
+        } else {
+            Path::new(&project).join("IRONMEM.md")
+        };
+        let removed = match std::fs::read(&path) {
+            Ok(bytes) if format!("{:x}", Sha256::digest(&bytes)) == hash => {
+                std::fs::remove_file(&path)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                tracing::warn!(%project,"Generated context was edited; preserved user file after invalidation");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failures.push(format!("{}: {e}", path.display()));
+                continue;
+            }
         }
         sqlx::query(
             "DELETE FROM generated_context_files WHERE project=$1 AND content_hash=$2 AND dirty=$3",
@@ -310,6 +423,11 @@ pub async fn invalidate_generated_files(db: &crate::db::Database) -> Result<()> 
         .await?;
     }
     tx.commit().await?;
+    anyhow::ensure!(
+        failures.is_empty(),
+        "context cleanup pending: {}",
+        failures.join(", ")
+    );
     Ok(())
 }
 
@@ -426,6 +544,53 @@ mod tests {
             report.bytes
         );
         db.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_retries_only_failed_entries() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = crate::db::Database::new(root.path().join("test.db").to_str().unwrap()).await?;
+        db.migrate().await?;
+        let blocked = root.path().join("blocked");
+        let healthy = root.path().join("healthy");
+        for project in [&blocked, &healthy] {
+            std::fs::create_dir(project)?;
+            inject_memories(&db, project.to_str().unwrap(), &[memory(1, "registered")]).await?;
+        }
+        let file = blocked.join("IRONMEM.md");
+        std::fs::remove_file(&file)?;
+        std::fs::create_dir(&file)?;
+        sqlx::query("UPDATE generated_context_files SET dirty=1")
+            .execute(&db.pool)
+            .await?;
+        assert!(invalidate_generated_files(&db).await.is_err());
+        assert!(!healthy.join("IRONMEM.md").exists());
+        let pending =
+            sqlx::query_scalar::<_, String>("SELECT project FROM generated_context_files")
+                .fetch_all(&db.pool)
+                .await?;
+        assert_eq!(pending, [blocked.to_str().unwrap()]);
+        std::fs::remove_dir(file)?;
+        invalidate_generated_files(&db).await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn managed_context_revokes_bytes_and_preserves_edits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("IRONMEM.md");
+        let target = root.path().join("private/context.md");
+        prepare_context_link(&file, &target, None)?;
+        std::fs::write(&target, "generated")?;
+        assert_eq!(std::fs::read_to_string(&file)?, "generated");
+        std::fs::remove_file(&target)?;
+        assert!(!file.exists());
+        prepare_context_link(&file, &target, None)?;
+        std::fs::write(&file, "my edit")?;
+        assert!(prepare_context_link(&file, &target, Some("different")).is_err());
+        assert_eq!(std::fs::read_to_string(&file)?, "my edit");
         Ok(())
     }
 

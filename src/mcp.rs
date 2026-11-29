@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 type JsonObject = serde_json::Map<String, serde_json::Value>;
+const ACCESS_ASSERTION_HEADER: &str = "cf-access-jwt-assertion";
 
 fn schema(val: serde_json::Value) -> Arc<JsonObject> {
     Arc::new(val.as_object().expect("schema must be an object").clone())
@@ -51,13 +52,7 @@ fn error_result(message: impl Into<String>) -> CallToolResult {
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
-        return None;
-    }
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+    single_header(headers, header::AUTHORIZATION.as_str())?.strip_prefix("Bearer ")
 }
 
 fn http_server_config(
@@ -127,29 +122,62 @@ fn optional_env(name: &str) -> Result<Option<String>> {
     }
 }
 
-fn http_router(server: IronMemServer, http_config: StreamableHttpServerConfig) -> axum::Router {
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn http_router(
+    server: IronMemServer,
+    http_config: StreamableHttpServerConfig,
+    gateway_auth: Option<crate::mcp_access::CloudflareAccess>,
+) -> axum::Router {
     let auth_token = server.config.auth_token.clone();
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),
         http_config,
     );
-    with_optional_bearer_auth(
-        axum::Router::new().route("/mcp", axum::routing::any_service(service)),
-        auth_token,
-    )
+    let router = axum::Router::new().route("/mcp", axum::routing::any_service(service));
+    let Some(gateway_auth) = gateway_auth.map(Arc::new) else {
+        return with_optional_bearer_auth(router, auth_token);
+    };
+    router.route_layer(middleware::from_fn(
+        move |mut request: Request, next: Next| {
+            let gateway_auth = Arc::clone(&gateway_auth);
+            async move {
+                let assertion = single_header(request.headers(), ACCESS_ASSERTION_HEADER);
+                let Some(principal) = gateway_auth.authenticate(assertion).await else {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "Missing or invalid Cloudflare Access assertion",
+                    )
+                        .into_response();
+                };
+                request.headers_mut().remove(ACCESS_ASSERTION_HEADER);
+                request.headers_mut().remove(header::AUTHORIZATION);
+                request.extensions_mut().insert(principal);
+                next.run(request).await
+            }
+        },
+    ))
 }
 
 async fn require_bearer_auth(request: Request, next: Next, auth_token: String) -> Response {
     match extract_bearer_token(request.headers()) {
         Some(token) if token == auth_token => next.run(request).await,
-        _ => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            "Missing or invalid bearer token",
-        )
-            .into_response(),
+        _ => unauthorized(),
     }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        "Missing or invalid bearer token",
+    )
+        .into_response()
 }
 
 fn with_optional_bearer_auth(router: axum::Router, auth_token: Option<String>) -> axum::Router {
@@ -194,10 +222,14 @@ impl IronMemServer {
         let channel = if self.policy_principal.authority == "local_operator" {
             crate::egress::PurposeChannel::LocalOperator(self.policy_principal.actor.clone())
         } else {
-            // Shared-token MCP is not per-agent identity. Strict calls must
-            // carry a trusted purpose attestation.
             crate::egress::PurposeChannel::Remote {
-                authenticated_agent: None,
+                authenticated_agent: (self.policy_principal.authority == "authenticated_agent")
+                    .then(|| {
+                        self.policy_principal
+                            .actor
+                            .trim_start_matches("agent:")
+                            .to_owned()
+                    }),
             }
         };
         crate::egress::gate_memories_with_query(
@@ -1005,6 +1037,10 @@ impl IronMemServer {
             "memory_edges": stats.total_memory_edges,
             "memory_chunks": stats.total_memory_chunks,
             "db_path": self.config.db_path,
+            "semantic_search": self.embedder.as_ref().map(|embedder| serde_json::json!({
+                "model": embedder.id(),
+                "dimensions": embedder.dim(),
+            })),
             "ccr": stats.ccr_json(),
             "access_telemetry": crate::access::status(),
             "influence": {
@@ -1968,7 +2004,27 @@ impl ServerHandler for IronMemServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let principal = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<crate::influence::PolicyPrincipal>());
+        if let Some(principal) = principal {
+            let server = Self {
+                policy_principal: principal.clone(),
+                ..self.clone()
+            };
+            return server.dispatch_tool(request).await;
+        }
+        self.dispatch_tool(request).await
+    }
+}
+
+impl IronMemServer {
+    async fn dispatch_tool(
+        &self,
+        request: CallToolRequestParams,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
         let result = match request.name.as_ref() {
@@ -2032,12 +2088,25 @@ pub async fn run_streamable_http(
     let allowed_origins = optional_env("IRONMEM_MCP_ALLOWED_ORIGINS")?;
     let http_config = http_server_config(allowed_hosts.as_deref(), allowed_origins.as_deref())?;
     let cancellation = http_config.cancellation_token.clone();
+    let gateway_auth = config
+        .mcp_gateway
+        .as_ref()
+        .map(crate::mcp_access::CloudflareAccess::new)
+        .transpose()?;
+    anyhow::ensure!(
+        gateway_auth.is_none() || bind.ip().is_loopback(),
+        "MCP gateway origin must bind to loopback"
+    );
     let (embedder, store) = vectorstore::build_semantic(&db, &config).await;
     let policy_principal = crate::influence::PolicyPrincipal::configured(
         "ironmem:mcp:http",
         "shared_mcp",
         config.mcp_namespaces.clone(),
-        config.mcp_capabilities.clone(),
+        if gateway_auth.is_some() {
+            Vec::new()
+        } else {
+            config.mcp_capabilities.clone()
+        },
     );
     let server = IronMemServer {
         db,
@@ -2046,7 +2115,7 @@ pub async fn run_streamable_http(
         store,
         policy_principal,
     };
-    let app = http_router(server, http_config);
+    let app = http_router(server, http_config, gateway_auth);
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("IronMem MCP Streamable HTTP server listening on {}", bind);
@@ -2127,6 +2196,17 @@ mod tests {
         token: &str,
         body: serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
+        http_rpc_with_headers(app, host, origin, token, &[], body).await
+    }
+
+    async fn http_rpc_with_headers(
+        app: &Router,
+        host: &str,
+        origin: Option<&str>,
+        token: &str,
+        headers: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
         let mut request = HttpRequest::builder()
             .method("POST")
             .uri("/mcp")
@@ -2137,6 +2217,9 @@ mod tests {
             .header("mcp-protocol-version", "2025-03-26");
         if let Some(origin) = origin {
             request = request.header(header::ORIGIN, origin);
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
         }
         let response = app
             .clone()
@@ -2168,7 +2251,11 @@ mod tests {
             vec![],
             vec![],
         );
-        let app = http_router(server.clone(), http_server_config(None, None).unwrap());
+        let app = http_router(
+            server.clone(),
+            http_server_config(None, None).unwrap(),
+            None,
+        );
         for (host, origin, token, expected) in [
             ("localhost", None, "wrong-token", StatusCode::UNAUTHORIZED),
             (
@@ -2233,6 +2320,7 @@ mod tests {
         let public = http_router(
             server.clone(),
             http_server_config(Some("mcp.example:443"), Some("https://app.example")).unwrap(),
+            None,
         );
         assert_eq!(
             http_rpc(
@@ -2260,6 +2348,176 @@ mod tests {
         );
         drop(app);
         drop(public);
+        close_and_remove_test_db(server, &path).await;
+    }
+
+    #[tokio::test]
+    async fn gateway_identity_is_per_request_and_diagnostics_are_explicitly_scoped() {
+        let (mut server, path) = test_server().await;
+        Arc::make_mut(&mut server.config).influence.enabled = true;
+        server.policy_principal = crate::influence::PolicyPrincipal::configured(
+            "ironmem:mcp:http",
+            "shared_mcp",
+            vec![],
+            vec![],
+        );
+        use crate::mcp_access::test_support::{fixture, token};
+        let (verifier, signer) = fixture();
+        let app = http_router(
+            server.clone(),
+            http_server_config(None, None).unwrap(),
+            Some(verifier),
+        );
+        let project = "synthetic-gateway";
+        let session = db::create_session(&server.db, project).await.unwrap();
+        let id = db::insert_memory(
+            &server.db,
+            project,
+            &session,
+            "cobalt diagnostic canary",
+            None,
+        )
+        .await
+        .unwrap();
+        let owner_token = token(
+            &signer,
+            "owner-id",
+            "Owner@example.com",
+            serde_json::json!({}),
+        );
+        let other_token = token(
+            &signer,
+            "other-id",
+            "other@example.com",
+            serde_json::json!({}),
+        );
+        let wrong_audience = token(
+            &signer,
+            "owner-id",
+            "Owner@example.com",
+            serde_json::json!({"aud": ["b".repeat(64)]}),
+        );
+        let wrong_issuer = token(
+            &signer,
+            "owner-id",
+            "Owner@example.com",
+            serde_json::json!({"iss": "https://other.cloudflareaccess.com"}),
+        );
+        let expired = token(
+            &signer,
+            "owner-id",
+            "Owner@example.com",
+            serde_json::json!({"exp": 1}),
+        );
+        let wrong_signature = format!("{}.AA", owner_token.rsplit_once('.').unwrap().0);
+        let owner = [(ACCESS_ASSERTION_HEADER, owner_token.as_str())];
+        let other = [
+            (ACCESS_ASSERTION_HEADER, other_token.as_str()),
+            ("cf-access-authenticated-user-email", "owner@example.com"),
+        ];
+        let duplicate = [owner[0], other[0]];
+        let call = |name, arguments| serde_json::json!({"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let diagnosis = |namespace| {
+            call(
+                "memory_diagnose",
+                serde_json::json!({"request":{"namespace":namespace,"project":project,"memory_id":id}}),
+            )
+        };
+        for headers in [
+            &[],
+            duplicate.as_slice(),
+            &[(ACCESS_ASSERTION_HEADER, wrong_audience.as_str())],
+            &[(ACCESS_ASSERTION_HEADER, wrong_issuer.as_str())],
+            &[(ACCESS_ASSERTION_HEADER, expired.as_str())],
+            &[(ACCESS_ASSERTION_HEADER, wrong_signature.as_str())],
+        ] {
+            let (status, _) = http_rpc_with_headers(
+                &app,
+                "localhost",
+                None,
+                "irrelevant-bearer",
+                headers,
+                diagnosis("local"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, response) = http_rpc_with_headers(
+            &app,
+            "localhost",
+            None,
+            "irrelevant-bearer",
+            &owner,
+            diagnosis("local"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let report: serde_json::Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(report["entries"][0]["memory_id"], id);
+        assert!(report["context"].is_null());
+        assert_eq!(
+            report["entries"][0]["decision"]["purpose"]["authority"],
+            "authenticated_agent"
+        );
+        assert_eq!(
+            report["entries"][0]["decision"]["purpose"]["subject_agent_id"],
+            "cloudflare-access:owner-id"
+        );
+
+        for (headers, namespace, error) in [
+            (other.as_slice(), "local", "diagnostics:read"),
+            (owner.as_slice(), "restricted", "restricted"),
+        ] {
+            let (_, response) = http_rpc_with_headers(
+                &app,
+                "localhost",
+                None,
+                "irrelevant-bearer",
+                headers,
+                diagnosis(namespace),
+            )
+            .await;
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(error),
+                "{response}"
+            );
+        }
+        for (headers, subject) in [
+            (other.as_slice(), "cloudflare-access:other-id"),
+            (owner.as_slice(), "cloudflare-access:owner-id"),
+        ] {
+            let search = call(
+                "search_memories",
+                serde_json::json!({"project":project,"query":"cobalt","semantic":false}),
+            );
+            let (_, response) = http_rpc_with_headers(
+                &app,
+                "localhost",
+                None,
+                "irrelevant-bearer",
+                headers,
+                search,
+            )
+            .await;
+            let result: serde_json::Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(result["memories"][0]["id"], id);
+            assert_eq!(
+                result["influence_decisions"][0]["purpose"]["authority"],
+                "authenticated_agent"
+            );
+            assert_eq!(
+                result["influence_decisions"][0]["purpose"]["subject_agent_id"],
+                subject
+            );
+        }
+        drop(app);
         close_and_remove_test_db(server, &path).await;
     }
 

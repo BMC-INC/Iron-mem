@@ -1,5 +1,6 @@
 mod access;
 mod access_mutations;
+mod activity;
 mod assertions;
 mod auto_dream;
 mod bench;
@@ -27,6 +28,7 @@ mod hooks;
 mod influence;
 mod local_extractor;
 mod mcp;
+mod mcp_access;
 mod metrics;
 mod observer;
 mod profile;
@@ -1337,10 +1339,11 @@ async fn run_server(mut cfg: config::Config, mcp_sse_bind: Option<String>) -> Re
     // (Wave 4) Load the cross-encoder reranker once at startup if selected. The
     // load is blocking (model download + ONNX init); on failure the rerank path
     // falls back to the LLM reranker.
-    if rest_cfg
-        .rerank
-        .backend
-        .eq_ignore_ascii_case("cross_encoder")
+    if rest_cfg.rerank.enabled
+        && rest_cfg
+            .rerank
+            .backend
+            .eq_ignore_ascii_case("cross_encoder")
     {
         let model = rest_cfg.rerank.cross_encoder_model.clone();
         let _ = tokio::task::spawn_blocking(move || crate::reranker::init(&model)).await;
@@ -1829,6 +1832,11 @@ async fn run_mcp(cfg: config::Config) -> Result<()> {
 }
 
 async fn run_serve(mut cfg: config::Config, public: bool, no_auth: bool) -> Result<()> {
+    let gateway = cfg.mcp_gateway.is_some();
+    anyhow::ensure!(
+        !gateway || !(public || no_auth),
+        "MCP gateway authentication cannot be combined with --public or --no-auth"
+    );
     let db_url = cfg.effective_database_url();
     let database = db::Database::new(&db_url).await?;
     database.migrate().await?;
@@ -1836,7 +1844,7 @@ async fn run_serve(mut cfg: config::Config, public: bool, no_auth: bool) -> Resu
 
     let sse_port = cfg.mcp_sse_port;
     let bind = serve_bind_addr(sse_port);
-    let auth_token = if no_auth {
+    let auth_token = if gateway || no_auth {
         cfg.auth_token = None;
         None
     } else {
@@ -1849,6 +1857,7 @@ async fn run_serve(mut cfg: config::Config, public: bool, no_auth: bool) -> Resu
     println!("  Local:  http://127.0.0.1:{}/mcp", sse_port);
     match auth_token.as_deref() {
         Some(token) => println!("  Auth:   Bearer {}", token),
+        None if gateway => println!("  Auth:   Cloudflare Access assertion"),
         None => println!("  Auth:   Disabled (--no-auth)"),
     }
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");

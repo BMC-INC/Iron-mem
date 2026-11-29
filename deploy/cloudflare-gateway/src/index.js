@@ -4,8 +4,11 @@ const ALLOWED_METHODS = new Set(["GET", "POST", "DELETE"]);
 
 const REQUEST_HEADERS = [
   "accept",
+  "cf-access-jwt-assertion",
   "content-type",
   "last-event-id",
+  "mcp-method",
+  "mcp-name",
   "mcp-protocol-version",
   "mcp-session-id",
   "user-agent",
@@ -80,6 +83,8 @@ export async function handleRequest(request, env, ctx) {
     });
   }
 
+  // The origin verifies the signed Access assertion. Caller credentials and
+  // unsigned identity headers are excluded from the request allowlist.
   const headers = selectHeaders(request.headers, REQUEST_HEADERS);
   const hasBody = request.method !== "GET" && request.method !== "DELETE";
 
