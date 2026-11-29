@@ -701,6 +701,31 @@ codex mcp get ironmem
 Open a new Codex task after adding the server. MCP tools are loaded when a task
 starts, so an already-open task will not hot-load the new tool list.
 
+For automatic tool capture on macOS or Linux, install the Codex hook from this checkout:
+
+```bash
+mkdir -p ~/.codex/hooks
+install -m 700 hooks/codex/ironmem-hook.py ~/.codex/hooks/ironmem-hook.py
+```
+
+In `~/.codex/hooks.json`, register `"$HOME/.codex/hooks/ironmem-hook.py"` as a
+command for `SessionStart`, `PostToolUse`, `Stop`, and `PreCompact`. Codex
+versions with `SessionEnd` can also use that event to finalize an interrupted
+turn. Replace any older IronMem entries for the same events to avoid double
+capture. Review and enable the commands in Codex's hooks settings.
+
+Session start injects project context. The first tool call opens an IronMem
+recording keyed by the chat and, when supplied by Codex, the turn ID.
+`Stop` and `PreCompact` finalize that recording for extraction. The next
+tool call opens a fresh recording. Parallel chats in one repository keep
+separate observation histories while sharing project-scoped recall.
+
+Run the lifecycle and recall regression against an installed binary:
+
+```bash
+python3 scripts/test_codex_hooks.py --binary ~/.ironmem/bin/ironmem
+```
+
 ### claude.ai (Web)
 
 claude.ai runs in the cloud, so it **cannot** reach `localhost`.
