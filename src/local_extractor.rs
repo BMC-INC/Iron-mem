@@ -39,13 +39,38 @@ pub fn extract(observations: &[Observation]) -> LocalExtraction {
 
         if is_natural_language_tool(&observation.tool) {
             if let Some(input) = &observation.input {
-                extract_signal_sentences(
-                    input,
-                    &mut facts,
-                    &mut procedures,
-                    &mut seen_facts,
-                    &mut seen_procedures,
-                );
+                // Hook clients serialize tool arguments as JSON. Only interpret
+                // authored text fields; recipients, tool results and schemas
+                // are not statements made by the author.
+                let payload = serde_json::from_str::<serde_json::Value>(input).ok();
+                let mut extract_text = |text: &str| {
+                    extract_markers(
+                        text,
+                        &mut facts,
+                        &mut procedures,
+                        &mut seen_facts,
+                        &mut seen_procedures,
+                    );
+                    extract_signal_sentences(
+                        text,
+                        &mut facts,
+                        &mut procedures,
+                        &mut seen_facts,
+                        &mut seen_procedures,
+                    );
+                };
+                match payload {
+                    Some(serde_json::Value::Object(fields)) => {
+                        for key in ["message", "text", "content", "description", "subject"] {
+                            if let Some(text) = fields.get(key).and_then(|value| value.as_str()) {
+                                extract_text(text);
+                            }
+                        }
+                    }
+                    Some(serde_json::Value::String(text)) => extract_text(&text),
+                    None if !input.trim_start().starts_with(['{', '[']) => extract_text(input),
+                    _ => {}
+                }
             }
         }
 
@@ -86,7 +111,7 @@ fn extract_signal_sentences(
     seen_facts: &mut HashSet<String>,
     seen_procedures: &mut HashSet<String>,
 ) {
-    for raw in text.split(['\n', '\r']) {
+    for raw in text.lines().flat_map(|line| line.split_inclusive(". ")) {
         let sentence = raw
             .trim()
             .trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']' | '{' | '}' | ','));
@@ -138,7 +163,14 @@ fn is_natural_language_tool(tool: &str) -> bool {
         || lower.contains("approvedmemory")
         || lower.contains("askuser")
         || lower.contains("sendmessage")
-        || lower == "remember"
+        || matches!(
+            lower.as_str(),
+            "collaborationsend_message"
+                | "collaboration.send_message"
+                | "send_message_to_user_async"
+                | "functions.send_message_to_user_async"
+                | "remember"
+        )
 }
 
 fn strip_prefix_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -213,6 +245,32 @@ mod tests {
             vec!["ExecLayer decided to require signed receipts."]
         );
         assert!(result.procedures.is_empty());
+    }
+
+    #[test]
+    fn extracts_authored_sentences_from_codex_messages() {
+        let result = extract(&[
+            obs(
+                "collaborationsend_message",
+                r#"{"target":"This should remain metadata","message":"We verified the snapshot restore. Other checks are pending."}"#,
+                "",
+            ),
+            obs(
+                "send_message_to_user_async",
+                r#"{"message":"The importer must preserve receipt identifiers."}"#,
+                "",
+            ),
+            obs(
+                "Bash",
+                r#"{"message":"The importer must ignore shell output."}"#,
+                "",
+            ),
+        ]);
+        assert_eq!(result.facts, ["We verified the snapshot restore."]);
+        assert_eq!(
+            result.procedures,
+            ["The importer must preserve receipt identifiers."]
+        );
     }
 
     #[test]

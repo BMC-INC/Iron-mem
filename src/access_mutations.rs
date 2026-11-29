@@ -7,6 +7,7 @@ use anyhow::Result;
 pub async fn migrate(db: &Database) -> Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS memory_mutations(memory_id BIGINT PRIMARY KEY REFERENCES memory_meta(memory_id) ON DELETE CASCADE, observed_since BIGINT NOT NULL, mutation_count BIGINT NOT NULL DEFAULT 0)").execute(&db.pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS generated_context_files(project TEXT PRIMARY KEY, content_hash TEXT NOT NULL, dirty BIGINT NOT NULL DEFAULT 0)").execute(&db.pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS managed_context_files(project TEXT PRIMARY KEY REFERENCES generated_context_files(project) ON DELETE CASCADE)").execute(&db.pool).await?;
     sqlx::query("INSERT INTO memory_mutations(memory_id,observed_since) SELECT memory_id,$1 FROM memory_meta WHERE 1=1 ON CONFLICT(memory_id) DO NOTHING").bind(chrono::Utc::now().timestamp()).execute(&db.pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS context_revision(singleton BIGINT PRIMARY KEY,revision BIGINT NOT NULL)").execute(&db.pool).await?;
     sqlx::query("INSERT INTO context_revision(singleton,revision) VALUES(1,0) ON CONFLICT(singleton) DO NOTHING").execute(&db.pool).await?;
