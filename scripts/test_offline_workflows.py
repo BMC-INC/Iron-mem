@@ -16,22 +16,25 @@ import tempfile
 def exercise(binary, root):
     db = root / "fixture.db"
     config = root / "settings.json"
-    secret = root / "credentials.json"
-    secret.write_text(json.dumps({"auth_token": "isolated-fixture-token"}))
-    secret.chmod(0o600)
+    # Keep the relative filename in settings and all values in a separate file.
+    filename = "credentials.json"
+    private_file = root / filename
+    with os.fdopen(os.open(private_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump({"auth_token": "isolated-fixture-token"}, f)
     key = root / "key"
-    key.write_bytes(os.urandom(32))
-    key.chmod(0o600)
+    with os.fdopen(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(os.urandom(32))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     config.write_text(json.dumps({
-        "db_path": str(db), "mcp_sse_port": port, "credentials_file": secret.name,
+        "db_path": str(db), "mcp_sse_port": port, "credentials_file": filename,
         "embedding": {"provider": "none"}, "compression": {"mode": "local"},
         "auto_dream": {"enabled": False}, "rerank": {"enabled": False},
         "observer": {"enabled": False},
         "influence": {"confirmation_key_file": str(key)},
     }))
+    assert "isolated-fixture-token" not in config.read_text()
     env = {k: os.environ[k] for k in ("PATH", "LLVM_PROFILE_FILE", "TMPDIR") if k in os.environ}
     env.update(HOME=str(root), USERPROFILE=str(root), XDG_CONFIG_HOME=str(root))
     project = root / "project"
@@ -45,10 +48,10 @@ def exercise(binary, root):
         assert (p.returncode != 0) == fails, (args, p.stdout, p.stderr)
         return p.stdout
 
-    assert json.loads(run("config"))["credentials_file"] == secret.name
-    secret.chmod(0o644)
+    assert json.loads(run("config"))["credentials_file"] == filename
+    private_file.chmod(0o644)
     run("config", fails=True)
-    secret.chmod(0o600)
+    private_file.chmod(0o600)
     strict = {"IRONMEM_INFLUENCE_ENABLED": "yes", "IRONMEM_INFLUENCE_MODE": "strict",
               "IRONMEM_INFLUENCE_REQUIRE_PURPOSE": "false", "IRONMEM_INFLUENCE_RECORD_DENIALS": "1",
               "IRONMEM_INFLUENCE_FAIL_CLOSED": "true"}
