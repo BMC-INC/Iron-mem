@@ -658,10 +658,30 @@ async fn refresh_profile(
     }))
 }
 
+// Reject invalid request sizes before converting them to usize or passing
+// them to SQL, where a negative LIMIT can mean an unbounded result set.
+pub(crate) const MAX_REQUEST_ROWS: u64 = 10_000;
+
+fn request_size<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: TryFrom<u64>,
+{
+    Option::<u64>::deserialize(deserializer)?
+        .map(|value| {
+            if !(1..=MAX_REQUEST_ROWS).contains(&value) {
+                return Err(serde::de::Error::custom("request size must be 1..=10000"));
+            }
+            T::try_from(value).map_err(|_| serde::de::Error::custom("invalid request size"))
+        })
+        .transpose()
+}
+
 // GET /corrections?project=&limit=  (mined error_solution memories)
 #[derive(Deserialize)]
 pub struct CorrectionsQuery {
     pub project: Option<String>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
 }
 
@@ -693,6 +713,7 @@ pub struct GraphQuery {
     pub project: Option<String>,
     pub history: Option<bool>,
     pub at: Option<String>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<usize>,
 }
 
@@ -826,6 +847,7 @@ pub struct ReflectionRequest {
     pub project: Option<String>,
     pub dry_run: Option<bool>,
     pub apply: Option<bool>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
     /// Synthesis only: cap on the number of entity-groups the LLM is run over
     /// (bounds cost). Ignored by /reflect and /dream.
@@ -916,6 +938,7 @@ async fn create_snapshot(
 
 #[derive(Deserialize)]
 pub struct SnapshotListQuery {
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
 }
 
@@ -1242,6 +1265,7 @@ async fn restore_snapshot(
 pub struct SyncQuery {
     pub project: Option<String>,
     pub after_lamport: Option<i64>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
 }
 
@@ -1316,6 +1340,7 @@ async fn compress_session(
 #[derive(Deserialize)]
 pub struct ContextQuery {
     pub project: String,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
     pub query: Option<String>,
     pub namespace: Option<String>,
@@ -1325,6 +1350,7 @@ pub struct ContextQuery {
     /// Optional wide candidate pool for reranking experiments. Final output is
     /// still capped by `limit`; this only controls how many candidates the LLM
     /// may promote from.
+    #[serde(default, deserialize_with = "request_size")]
     pub pool: Option<usize>,
 }
 
@@ -1360,10 +1386,12 @@ pub struct ContextResponse {
 pub struct EvaluateContextRequest {
     pub project: String,
     pub query: Option<String>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
     pub namespace: Option<String>,
     #[serde(default)]
     pub rerank: bool,
+    #[serde(default, deserialize_with = "request_size")]
     pub pool: Option<usize>,
     pub purpose: crate::purpose::RecallPurpose,
 }
@@ -1746,6 +1774,7 @@ async fn evaluate_context(
 #[derive(Deserialize)]
 pub struct SkimQuery {
     pub project: Option<String>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
     pub global: Option<String>,
     pub namespace: Option<String>,
@@ -1935,6 +1964,7 @@ pub struct GraphWindowQuery {
     pub query: Option<String>,
     pub history: Option<bool>,
     pub at: Option<String>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<usize>,
 }
 
@@ -2277,12 +2307,14 @@ async fn api_simulate_memory_influence(
 pub struct MemoriesQuery {
     pub project: Option<String>,
     pub query: Option<String>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
     pub namespace: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ProjectsQuery {
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
 }
 
@@ -2374,6 +2406,7 @@ async fn api_delete_memory(
 #[derive(Deserialize)]
 pub struct SessionsQuery {
     pub project: Option<String>,
+    #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
 }
 
