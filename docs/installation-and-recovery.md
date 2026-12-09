@@ -21,6 +21,20 @@ Local extraction requires no cloud key. No provider credential is installed or
 printed. The installer does not restart running services. Add the printed binary
 folder to PATH yourself if necessary.
 
+### Binary-only installation with Cargo
+
+From a source checkout, use Cargo to manage only the executable. This leaves
+assistant settings and hooks untouched. Choose an empty installation root.
+
+```sh
+root="$HOME/.local/ironmem-cli"
+cargo install --path . --locked --root "$root"
+"$root/bin/ironmem" --version
+```
+
+To remove the binary, run `cargo uninstall --root "$root" ironmem` with the
+same root. This preserves memory databases and settings.
+
 ## Connect an assistant
 
 The installer writes `.ironmem/mcp.json` with an absolute binary path and explicit
@@ -86,3 +100,13 @@ It uses temporary settings, databases and install directories. It checks MCP
 transport, retrieval, export/import, idempotent installation, backup recovery,
 hook merging, stale purge plans, legal holds, writer locks and empty-store
 reinitialization. No installed service or personal memory is modified.
+
+## Staged POSIX packages
+
+Use `make all` to build and `make install DESTDIR="$stage" PREFIX=/usr`
+to stage the standalone executable under an empty absolute staging directory.
+The destination is `$stage/usr/bin/ironmem`. Run
+`make uninstall DESTDIR="$stage" PREFIX=/usr` to remove that executable.
+No hooks or configuration files are written. Set BINARY to stage a prebuilt
+executable. Installation copies bytes unchanged. For a release build with
+symbols use `CARGO_PROFILE_RELEASE_DEBUG=2 CARGO_PROFILE_RELEASE_STRIP=false make all`.

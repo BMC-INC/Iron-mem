@@ -67,10 +67,19 @@ the workflow. Run from the repository root with DATABASE_URL unset.
 ```sh
 cargo test --locked
 cargo test --locked --bin ironmem -- input_ --nocapture
-cargo +nightly-2026-04-23 llvm-cov --locked --branch --json --output-path target/coverage.json
-python3 scripts/coverage.py target/coverage.json
+scripts/measure-coverage.sh
 scripts/asan.sh
 ```
+
+The [measurement script](../scripts/measure-coverage.sh) combines default
+tests and the deterministic evaluation. Set IRONMEM_TEST_POSTGRES_URL only
+for a disposable PostgreSQL database to include three additional tests, as
+in CI. The [statement estimator](../scripts/statement_coverage.py) maps Rust
+let declarations and expression statements to execution counts using LLVM
+segments and UTF-8 byte positions. Unmapped statements count as misses.
+Test-only items are excluded. Tail expressions without a statement node and
+macro expansions are not expanded into independent statements. Counts are
+an estimate and cannot establish coverage for the entire multilingual project.
 
 On x86 macOS use upstream Clang matching Rust's LLVM major for CC and CXX
 and set SDKROOT with xcrun. Apple Clang requires a different sanitizer runtime.
@@ -86,6 +95,26 @@ invalid lengths per dimension, checks both insert and nearest-neighbor rejection
 then verifies the original row remains searchable. This is deterministic input
 mutation with assertions. A passing run cannot exclude defects on untested paths.
 
+
+## Gateway verification and dependency review
+
+The gateway verifies signed access tokens using jsonwebtoken with AWS-LC.
+The [gateway regression](../src/mcp_access.rs) exercises valid signed tokens,
+malformed time fields, expired tokens and tokens that are not yet valid.
+The sanitizer job also checks the AWS-LC crypto archive for instrumented C code.
+The six-archive measurements below predate that dependency change.
+
+When reviewing dependencies, check [Dependabot](https://github.com/BMC-INC/Iron-mem/security/dependabot)
+and compare the registry packages in Cargo.lock, sdk/typescript/package-lock.json
+and deploy/cloudflare-gateway/package-lock.json against the
+[OSV batch API](https://google.github.io/osv.dev/post-v1-querybatch/).
+Use the exact name, version and ecosystem for each package, including optional
+and development packages. Review any bundled native components separately.
+Confirm the affected version range, distinguish maintenance notices from
+vulnerabilities, and verify the fix with a regression test where practical.
+For the gateway, run `npm ci` and `npm run check` in deploy/cloudflare-gateway.
+The Miniflare override can be removed when its own ws pin includes the fix
+for [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
 
 ## Local verification on December 9, 2026
 
@@ -158,3 +187,46 @@ suite passed 15/15 tests. Linux results are reported independently in CI.
 Excludes test-only items and src/e2e.rs. Each condition contributes two outcomes.
 
 Production function and closure entries: 1756/2444 (71.85%).
+
+## Additional review evidence
+
+The [six-month regression review](regression-review.md) links candidate fixes
+to automated regression cases and explains the difference between counting
+commits and counting bugs. For executable hardening, inspect the native binary
+with `otool -hv target/release/ironmem` on macOS. The December 9 x86_64
+optimized build for the first assurance change had the PIE flag, allowing
+the loader to randomize the executable address. Other targets need independent
+verification. The [security assurance case](security-assurance.md) explains
+the enforcement boundaries and remaining risks.
+
+### Checking registry packages and build stability
+
+Run `python3 scripts/check-advisories.py` with Python 3.11 or newer and curl.
+It sends registry names and versions to OSV. The job runs with the coverage
+checks and reports informational advisories for chrono, number_prefix, paste
+and pin-utils. Only those four exact version and advisory combinations are
+recognized as reviewed maintenance notices. Any new match requires review.
+On December 9 the dependency update yielded 575 distinct Cargo and npm
+registry versions with those four maintenance notices. This inventory does
+not cover system libraries, independent native code embedded upstream
+without a registry entry or tools installed outside the lockfiles.
+
+For a same-machine repeatability check on macOS or Linux, first populate
+the Cargo cache with `cargo build --locked`. Run
+`scripts/check-repeatability.sh` in a Git checkout with shasum available.
+It performs two offline builds at the same path, removing only its own
+temporary build directory between them, prints SHA-256 values and compares
+every byte. The check uses the default feature set with incremental compilation
+and debug information disabled. It does not compare packaged release archives,
+different compilers or different operating systems.
+
+On December 9, 2026 two clean x86_64 macOS builds with the same stable Rust
+toolchain compared byte-for-byte equal. Both SHA-256 digests were
+`da729ea4093c9ef7f14993da9562693289beac3965dc8d0708ec75c76a7525ec`.
+This digest identifies the local comparison pair only. It is not a release
+checksum. A separate optimized build passed binary staging, byte comparison,
+version and removal checks. The updated local measurement with PostgreSQL
+and the evaluation included gave 1,703/3,034 branch outcomes, 1,762/2,444
+function and closure entries and an estimated 4,641/6,420 statements (72.29%).
+The updated sanitizer run passed 351 unit tests and verified all seven native
+archive families including AWS-LC.

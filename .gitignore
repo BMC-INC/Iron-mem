@@ -35,3 +35,4 @@ IRONMEM.md
 HANDOFF*.md
 *_HANDOFF*.md
 .DS_Store
+/sdk/typescript/dist/
