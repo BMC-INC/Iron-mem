@@ -40,3 +40,37 @@ If a published build is wrong, do not move the existing tag. Fix `main`, bump th
 ## Install from a release binary
 
 Download the archive for the machine, check it against `SHA256SUMS`, and put `ironmem` or `ironmem.exe` on `PATH`. The source installers (`install.sh`, `install.ps1`) still build from a git checkout and print how to add `~/.ironmem/bin` to `PATH`. macOS and Windows may warn about an unsigned binary the first time it runs.
+
+## Verify a signed release
+
+Download `RELEASE.json`, `RELEASE.json.sigstore.json`, the four archives, and
+`SHA256SUMS` from the same GitHub Release into a clean directory. The signed
+manifest identifies the version, Git commit and tree, and SHA-256 digest of
+every platform archive and the checksum list. It authenticates the project’s
+endorsement of those exact bytes. Existing release signatures are retrospective.
+
+Use [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.1.5
+or compatible. The signature bundle supplies the ephemeral public key in its
+certificate. Cosign obtains the trusted Sigstore root through its authenticated
+TUF repository and verifies the certificate, signature, and transparency-log
+evidence. The private key exists only on the ephemeral signing runner. No
+private key is stored in the repository or on the public release page.
+
+From a trusted IronMem checkout, set `tag` to the expected version and `dir`
+to the download directory, then run:
+
+```bash
+case "$tag" in
+  v0.4.1|v0.4.2) workflow='sign-existing-release.yml@refs/heads/main' ;;
+  *) workflow="release.yml@refs/tags/$tag" ;;
+esac
+cosign verify-blob --bundle "$dir/RELEASE.json.sigstore.json" \
+  --certificate-identity "https://github.com/BMC-INC/Iron-mem/.github/workflows/$workflow" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$dir/RELEASE.json" &&
+python3 scripts/release_manifest.py check "$tag" "$dir" "$dir/RELEASE.json"
+```
+
+The checker needs Python 3.11 or newer and a checkout containing the requested
+tag. Use the binaries or check out the authenticated commit only after both
+commands succeed. A missing signature, verification error, changed file, or
+different local tag means the release has not been verified.

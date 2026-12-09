@@ -5,6 +5,17 @@ All notable changes to IronMem will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- CLI, REST and MCP reject unrecognized memory governance labels before storing
+  a record. Clients that sent misspelled labels and relied on fallback values
+  must correct the value or omit the optional field.
+- MCP checks every tool request against its published schema. Unknown fields
+  and invalid types return an invalid-parameters error. Bounded CLI result
+  limits follow the same 1–10,000 range as REST and MCP.
+- The release workflow signs the source and binary manifest with Sigstore.
+  See [release verification](RELEASING.md#verify-a-signed-release).
+
 ## [0.4.2]
 
 - Update bundled SQLite for CVE-2026-119375, refresh affected dependencies and enforce the confirmation-key minimum during verification. See the [0.4.2 upgrade and security notes](docs/releases/v0.4.2.md).

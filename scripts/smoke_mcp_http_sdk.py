@@ -63,6 +63,14 @@ async def smoke(binary, expected_version):
                             assert initialized.serverInfo.version == expected_version
                             tools = (await client.list_tools()).tools
                             baseline = json.loads((Path(__file__).resolve().parent.parent / "tests/fixtures/mcp_tools_before_rmcp_3.json").read_text())
+                            for tool in baseline:
+                                schema = tool["inputSchema"]
+                                schema["additionalProperties"] = False
+                                props = schema.get("properties", {})
+                                if "limit" in props:
+                                    props["limit"].update(minimum=1, maximum=10000)
+                                if "max_summary_bytes" in props:
+                                    props["max_summary_bytes"]["minimum"] = 0
                             assert [t.model_dump(by_alias=True, exclude_none=True) for t in tools] == baseline
                             marker = "HTTP SDK canary amber harbor preserves project memory."
                             saved = await client.call_tool("remember", {"project": str(project),
@@ -75,7 +83,7 @@ async def smoke(binary, expected_version):
                             return {"ok": True, "client": "official MCP Python SDK",
                                 "sdk_version": importlib.metadata.version("mcp"), "transport": "authenticated Streamable HTTP",
                                 "protocol": initialized.protocolVersion, "server": initialized.serverInfo.model_dump(),
-                                "tools": len(tools), "prior_tool_contract_preserved": True, "save_and_retrieve": True,
+                                "tools": len(tools), "reviewed_tool_contract_verified": True, "save_and_retrieve": True,
                                 "unauthenticated_rejected": True, "untrusted_origin_rejected": True,
                                 "stateless": True, "personal_database_opened": False}
             finally:

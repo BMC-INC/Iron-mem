@@ -149,7 +149,7 @@ enum SnapshotCommands {
     },
     /// List brain snapshots
     List {
-        #[arg(short, long, default_value = "20")]
+        #[arg(short, long, default_value = "20", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
     },
     /// Restore a project brain snapshot
@@ -179,7 +179,7 @@ enum SyncCommands {
         project: Option<String>,
         #[arg(long, default_value = "0")]
         after_lamport: i64,
-        #[arg(short, long, default_value = "100")]
+        #[arg(short, long, default_value = "100", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
     },
 }
@@ -351,7 +351,7 @@ enum Commands {
         #[arg(short, long)]
         project: Option<String>,
         /// Max results
-        #[arg(short, long, default_value = "10")]
+        #[arg(short, long, default_value = "10", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         /// Governance namespace/realm boundary
         #[arg(long, default_value = "local")]
@@ -365,7 +365,7 @@ enum Commands {
         /// Search query
         query: String,
         /// Max results
-        #[arg(short, long, default_value = "10")]
+        #[arg(short, long, default_value = "10", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         /// Governance namespace/realm boundary
         #[arg(long, default_value = "local")]
@@ -380,7 +380,7 @@ enum Commands {
         #[arg(short, long)]
         project: Option<String>,
         /// Max results
-        #[arg(short, long, default_value = "5")]
+        #[arg(short, long, default_value = "5", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         /// Governance namespace/realm boundary
         #[arg(long, default_value = "local")]
@@ -392,7 +392,7 @@ enum Commands {
     /// List projects with stored memories
     Projects {
         /// Max results
-        #[arg(short, long, default_value = "50")]
+        #[arg(short, long, default_value = "50", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
     },
 
@@ -402,7 +402,7 @@ enum Commands {
         #[arg(short, long)]
         project: Option<String>,
         /// Max results
-        #[arg(short, long, default_value = "20")]
+        #[arg(short, long, default_value = "20", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
     },
 
@@ -423,7 +423,7 @@ enum Commands {
         #[arg(short, long)]
         project: Option<String>,
         /// Max memories to inject
-        #[arg(short, long, default_value = "5")]
+        #[arg(short, long, default_value = "5", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         #[command(flatten)]
         purpose: RecallPurposeArgs,
@@ -520,7 +520,7 @@ enum Commands {
         #[arg(short, long)]
         all: bool,
         /// Max results
-        #[arg(short, long, default_value = "10")]
+        #[arg(short, long, default_value = "10", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
     },
 
@@ -541,7 +541,7 @@ enum Commands {
         #[arg(long)]
         at: Option<String>,
         /// Max graph edges
-        #[arg(short, long, default_value = "20")]
+        #[arg(short, long, default_value = "20", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
     },
 
@@ -587,7 +587,7 @@ enum Commands {
         #[arg(short, long)]
         all: bool,
         /// Max memories to inspect
-        #[arg(short, long, default_value = "50")]
+        #[arg(short, long, default_value = "50", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         /// Report extracted relation counts without writing edges
         #[arg(long)]
@@ -612,7 +612,7 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         since_timestamp: i64,
         /// Process at most this many archived or uncompressed sessions
-        #[arg(short, long, default_value_t = 5)]
+        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         /// Require at least this many observations (useful for a long-session canary)
         #[arg(long, default_value_t = 1)]
@@ -634,7 +634,7 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         min_observations: i64,
         /// Max sessions/projects to sweep in one run
-        #[arg(short, long, default_value_t = 20)]
+        #[arg(short, long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         /// Report candidates without mutating the database
         #[arg(long)]
@@ -805,7 +805,7 @@ enum Commands {
         dry_run: bool,
         #[arg(long)]
         apply: bool,
-        #[arg(short, long, default_value = "200")]
+        #[arg(short, long, default_value = "200", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         #[arg(long)]
         list: bool,
@@ -823,7 +823,7 @@ enum Commands {
         /// Promote accepted proposals into consolidated memories
         #[arg(long)]
         apply: bool,
-        #[arg(short, long, default_value = "200")]
+        #[arg(short, long, default_value = "200", value_parser = clap::value_parser!(i64).range(1..=10_000))]
         limit: i64,
         /// List existing dream/reflection proposals
         #[arg(long)]
@@ -1010,7 +1010,7 @@ async fn async_main() -> Result<()> {
                 expires_at,
                 legal_hold,
                 source_ref,
-            );
+            )?;
             run_remember(
                 &cfg,
                 &text,
@@ -2075,7 +2075,7 @@ async fn run_feedback(
         db::record_memory_feedback(&database, memory_id, &project, signal, weight, detail).await?;
     println!(
         "Recorded feedback #{id} for memory {memory_id}: signal={signal}, weight={:.2}",
-        weight.clamp(-2.0, 2.0)
+        weight
     );
     Ok(())
 }
@@ -2713,21 +2713,24 @@ fn build_cli_governance(
     expires_at: Option<i64>,
     legal_hold: bool,
     source_ref: Option<String>,
-) -> governance::MemoryGovernance {
-    governance::MemoryGovernance {
+) -> Result<governance::MemoryGovernance> {
+    Ok(governance::MemoryGovernance {
         namespace: governance::normalize_namespace(namespace),
-        source_type: governance::parse_source_type(source_type),
-        trust_tier: governance::parse_trust_tier(trust_tier),
+        source_type: governance::parse_source_type(source_type)?,
+        trust_tier: governance::parse_trust_tier(trust_tier)?,
         writer_identity: writer.or_else(|| Some("ironmem:cli".to_string())),
         source_ref,
         parent_memory_id: None,
-        classification: governance::parse_classification(classification),
-        consent_state: consent_state.and_then(governance::parse_consent_state),
+        classification: governance::parse_classification(classification)?,
+        consent_state: consent_state
+            .map(governance::parse_consent_state)
+            .transpose()?
+            .flatten(),
         residency,
         retention_policy_id,
         expires_at,
         legal_hold,
-    }
+    })
 }
 
 async fn run_forget(

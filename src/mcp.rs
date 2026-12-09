@@ -19,7 +19,16 @@ use std::sync::Arc;
 type JsonObject = serde_json::Map<String, serde_json::Value>;
 const ACCESS_ASSERTION_HEADER: &str = "cf-access-jwt-assertion";
 
-fn schema(val: serde_json::Value) -> Arc<JsonObject> {
+fn schema(mut val: serde_json::Value) -> Arc<JsonObject> {
+    // Reject misspelled arguments before applying defaults for absent fields.
+    val["additionalProperties"] = serde_json::json!(false);
+    if let Some(limit) = val["properties"].get_mut("limit") {
+        limit["minimum"] = serde_json::json!(1);
+        limit["maximum"] = serde_json::json!(crate::server::MAX_REQUEST_ROWS);
+    }
+    if let Some(bytes) = val["properties"].get_mut("max_summary_bytes") {
+        bytes["minimum"] = serde_json::json!(0);
+    }
     Arc::new(val.as_object().expect("schema must be an object").clone())
 }
 
@@ -1330,6 +1339,7 @@ impl IronMemServer {
                 ));
             }
         }
+        let invalid = |e: anyhow::Error| ErrorData::invalid_params(e.to_string(), None);
         let governance = crate::governance::MemoryGovernance {
             namespace: crate::governance::normalize_namespace(
                 args.get("namespace")
@@ -1340,12 +1350,14 @@ impl IronMemServer {
                 args.get("source_type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("user_input"),
-            ),
+            )
+            .map_err(invalid)?,
             trust_tier: crate::governance::parse_trust_tier(
                 args.get("trust_tier")
                     .and_then(|v| v.as_str())
                     .unwrap_or("high"),
-            ),
+            )
+            .map_err(invalid)?,
             writer_identity: args
                 .get("writer_identity")
                 .and_then(|v| v.as_str())
@@ -1360,11 +1372,15 @@ impl IronMemServer {
                 args.get("classification")
                     .and_then(|v| v.as_str())
                     .unwrap_or("internal"),
-            ),
+            )
+            .map_err(invalid)?,
             consent_state: args
                 .get("consent_state")
                 .and_then(|v| v.as_str())
-                .and_then(crate::governance::parse_consent_state),
+                .map(crate::governance::parse_consent_state)
+                .transpose()
+                .map_err(invalid)?
+                .flatten(),
             residency: args
                 .get("residency")
                 .and_then(|v| v.as_str())
@@ -1379,6 +1395,8 @@ impl IronMemServer {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         };
+        governance.validate().map_err(invalid)?;
+        crate::db::validate_memory_labels(scope, kind).map_err(invalid)?;
         let namespace = crate::governance::normalize_namespace(&governance.namespace);
 
         let memory_id = compress::remember_with_governance(
@@ -2038,34 +2056,87 @@ impl IronMemServer {
                 ));
             }
         }
+        // Compile the same local schemas advertised to clients once. No external
+        // resolver or user-supplied schema is enabled.
+        struct ToolContract {
+            validator: jsonschema::Validator,
+            integers: Vec<String>,
+        }
+        static VALIDATORS: std::sync::LazyLock<std::collections::HashMap<String, ToolContract>> =
+            std::sync::LazyLock::new(|| {
+                IronMemServer::build_tool_list()
+                    .into_iter()
+                    .map(|tool| {
+                        let schema = serde_json::Value::Object((*tool.input_schema).clone());
+                        let validator =
+                            jsonschema::validator_for(&schema).expect("built-in MCP schema");
+                        let integers = schema["properties"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter(|(_, spec)| spec["type"] == "integer")
+                            .map(|(name, _)| name.clone())
+                            .collect();
+                        (
+                            tool.name.to_string(),
+                            ToolContract {
+                                validator,
+                                integers,
+                            },
+                        )
+                    })
+                    .collect()
+            });
+        let contract = VALIDATORS
+            .get(request.name.as_ref())
+            .ok_or_else(|| ErrorData::invalid_params("unknown tool", None))?;
+        // Handlers read JSON integers with as_i64. Schema integer also accepts
+        // values like 1.0, which must not be mistaken for a missing argument.
+        for field in &contract.integers {
+            if args.get(field).is_some_and(|v| v.as_i64().is_none()) {
+                return Err(ErrorData::invalid_params(
+                    format!("invalid integer for {field}"),
+                    None,
+                ));
+            }
+        }
+        let value = serde_json::Value::Object(args);
+        if let Err(error) = contract.validator.validate(&value) {
+            // Error descriptions may contain the caller's memory text or credentials.
+            return Err(ErrorData::invalid_params(
+                format!("invalid tool arguments at {}", error.instance_path()),
+                None,
+            ));
+        }
+        let args = value.as_object().expect("arguments object");
         let result = match request.name.as_ref() {
-            "memory_diagnose" => self.handle_diagnose(&args).await,
-            "memory_assertion" => self.handle_assertion(&args).await,
-            "session_start" => self.handle_session_start(&args).await,
-            "session_end" => self.handle_session_end(&args).await,
-            "record_event" => self.handle_record_event(&args).await,
-            "compress_session" => self.handle_compress_session(&args).await,
-            "get_context" => self.handle_get_context(&args).await,
-            "memory_skim" => self.handle_memory_skim(&args).await,
+            "memory_diagnose" => self.handle_diagnose(args).await,
+            "memory_assertion" => self.handle_assertion(args).await,
+            "session_start" => self.handle_session_start(args).await,
+            "session_end" => self.handle_session_end(args).await,
+            "record_event" => self.handle_record_event(args).await,
+            "compress_session" => self.handle_compress_session(args).await,
+            "get_context" => self.handle_get_context(args).await,
+            "memory_skim" => self.handle_memory_skim(args).await,
             "get_status" => self.handle_get_status().await,
-            "retrieve_original" => self.handle_retrieve_original(&args).await,
-            "list_memories" => self.handle_list_memories(&args).await,
-            "search_memories" => self.handle_search_memories(&args).await,
-            "search_global" => self.handle_search_global(&args).await,
-            "list_projects" => self.handle_list_projects(&args).await,
-            "list_sessions" => self.handle_list_sessions(&args).await,
-            "inject_context" => self.handle_inject_context(&args).await,
-            "remember" => self.handle_remember(&args).await,
-            "get_memory_influence" => self.handle_get_memory_influence(&args).await,
-            "set_memory_influence" => self.handle_set_memory_influence(&args).await,
-            "manage_contradiction" => self.handle_manage_contradiction(&args).await,
+            "retrieve_original" => self.handle_retrieve_original(args).await,
+            "list_memories" => self.handle_list_memories(args).await,
+            "search_memories" => self.handle_search_memories(args).await,
+            "search_global" => self.handle_search_global(args).await,
+            "list_projects" => self.handle_list_projects(args).await,
+            "list_sessions" => self.handle_list_sessions(args).await,
+            "inject_context" => self.handle_inject_context(args).await,
+            "remember" => self.handle_remember(args).await,
+            "get_memory_influence" => self.handle_get_memory_influence(args).await,
+            "set_memory_influence" => self.handle_set_memory_influence(args).await,
+            "manage_contradiction" => self.handle_manage_contradiction(args).await,
             "get_profile" => self.handle_get_profile().await,
             "refresh_profile" => self.handle_refresh_profile().await,
-            "list_corrections" => self.handle_list_corrections(&args).await,
-            "memory_graph" => self.handle_memory_graph(&args).await,
-            "reconcile_memory_graph" => self.handle_reconcile_memory_graph(&args).await,
-            "dream_memory" => self.handle_dream_memory(&args).await,
-            "wipe_project" => self.handle_wipe_project(&args).await,
+            "list_corrections" => self.handle_list_corrections(args).await,
+            "memory_graph" => self.handle_memory_graph(args).await,
+            "reconcile_memory_graph" => self.handle_reconcile_memory_graph(args).await,
+            "dream_memory" => self.handle_dream_memory(args).await,
+            "wipe_project" => self.handle_wipe_project(args).await,
             _ => Err(ErrorData::invalid_params(
                 format!("unknown tool: {}", request.name),
                 None,
@@ -2160,13 +2231,24 @@ mod tests {
     use tower::util::ServiceExt;
 
     #[test]
-    fn sdk_upgrade_preserves_all_twenty_seven_tool_schemas() {
-        let baseline: serde_json::Value = serde_json::from_str(include_str!(
+    fn tool_contract_has_only_reviewed_changes_from_the_sdk_baseline() {
+        let mut baseline: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/mcp_tools_before_rmcp_3.json"
         ))
         .unwrap();
         let tools = IronMemServer::build_tool_list();
         assert_eq!(tools.len(), 27);
+        for tool in baseline.as_array_mut().unwrap() {
+            let schema = &mut tool["inputSchema"];
+            schema["additionalProperties"] = serde_json::json!(false);
+            if let Some(v) = schema["properties"].get_mut("limit") {
+                v["minimum"] = serde_json::json!(1);
+                v["maximum"] = serde_json::json!(10000);
+            }
+            if let Some(v) = schema["properties"].get_mut("max_summary_bytes") {
+                v["minimum"] = serde_json::json!(0);
+            }
+        }
         assert_eq!(serde_json::to_value(tools).unwrap(), baseline);
     }
 

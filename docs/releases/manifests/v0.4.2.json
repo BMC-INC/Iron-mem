@@ -1,0 +1,14 @@
+{
+  "commit": "ec1f636d74250370d59ad0b3d3c1dc80fc03ece7",
+  "format": 1,
+  "repository": "https://github.com/BMC-INC/Iron-mem",
+  "sha256": {
+    "SHA256SUMS": "01d3c1e3cad5b24bc5e4ea5113eff35f459715fdddd28498cafbba4c1f3e79f5",
+    "ironmem-aarch64-apple-darwin.tar.gz": "b5ae59c7f7b6ed406b4f51655422b30fc011c2ad366a86782901bbca2c147abf",
+    "ironmem-x86_64-apple-darwin.tar.gz": "daff0797004c56cac6b058020b38505c9cec90cce3c8fef548f1f789cbdc2e7c",
+    "ironmem-x86_64-pc-windows-msvc.zip": "f37bef02b6424dbe4fb2662242bbd4a63a22ef45b13e9c59a80a34ab125882a3",
+    "ironmem-x86_64-unknown-linux-gnu.tar.gz": "159e0a971c96d902eea72e2a03e19f76bd2dbc262cd8a01a9879d90843c2d84a"
+  },
+  "tag": "v0.4.2",
+  "tree": "5d8b04fa77423e181cfa8a8e18eaad1754fdd9c8"
+}

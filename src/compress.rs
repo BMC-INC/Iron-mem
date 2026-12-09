@@ -960,6 +960,7 @@ pub async fn remember_with_governance(
     tags: Option<&str>,
     governance: MemoryGovernance,
 ) -> Result<i64> {
+    db::validate_memory_labels(scope, kind)?;
     governance.validate()?;
     // Explicit memories aren't tied to a compressed session; mark the origin so
     // they're distinguishable in session-history joins (no FK to sessions).
@@ -1430,14 +1431,35 @@ mod tests {
             .unwrap();
         assert!(!proj_b.iter().any(|m| m.id == id));
 
-        // Unknown scope/kind clamp to the safe defaults; no embedder is fine.
-        let id2 = remember(&db, None, &store, "/tmp/projB", "bogus", "bogus", "x", None)
-            .await
-            .unwrap();
-        let info2 = db::get_memory_meta_full(&db, id2).await.unwrap();
+        // Supplied, unrecognized labels must not create a differently classified row.
+        for (scope, kind) in [("bogus", "session"), ("project", "bogus")] {
+            assert!(
+                remember(&db, None, &store, "/tmp/projB", scope, kind, "x", None)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            db::get_recent_memories_scoped(&db, "project", Some("/tmp/projB"), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let plain = remember(
+            &db,
+            None,
+            &store,
+            "/tmp/projB",
+            "project",
+            "session",
+            "x",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            (info2.scope.as_str(), info2.kind.as_str()),
-            ("project", "session")
+            db::get_memory_meta_full(&db, plain).await.unwrap().kind,
+            "session"
         );
 
         let _ = std::fs::remove_file(path);

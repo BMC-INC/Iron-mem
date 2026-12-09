@@ -397,6 +397,13 @@ async fn persist_children(
     procedures: &[String],
 ) -> Result<()> {
     let parent = db::get_memory_meta_full(db, candidate.memory_id).await?;
+    let classification = parse_classification(&parent.classification)?;
+    let consent_state = parent
+        .consent_state
+        .as_deref()
+        .map(parse_consent_state)
+        .transpose()?
+        .flatten();
     for (kind, items) in [("fact", facts), ("procedural", procedures)] {
         for (index, text) in items.iter().enumerate() {
             let source_ref = format!(
@@ -449,11 +456,8 @@ async fn persist_children(
                 writer_identity: Some("ironmem:offline-recovery".into()),
                 source_ref: Some(source_ref),
                 parent_memory_id: Some(candidate.memory_id),
-                classification: parse_classification(&parent.classification),
-                consent_state: parent
-                    .consent_state
-                    .as_deref()
-                    .and_then(parse_consent_state),
+                classification,
+                consent_state,
                 residency: parent.residency.clone(),
                 retention_policy_id: parent.retention_policy_id.clone(),
                 expires_at: parent.expires_at,

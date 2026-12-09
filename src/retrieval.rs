@@ -285,7 +285,10 @@ async fn apply_tier_boost(db: &Database, candidates: Vec<i64>) -> Result<Vec<i64
             // A missing tier reads as Medium (neutral), so legacy rows are unmoved.
             let tier = tiers
                 .get(&id)
-                .map(|s| crate::governance::parse_trust_tier(s))
+                .map(|s| {
+                    crate::governance::parse_trust_tier(s)
+                        .unwrap_or(crate::governance::TrustTier::Untrusted)
+                })
                 .unwrap_or(crate::governance::TrustTier::Medium);
             let boost = crate::governance::tier_authority_boost(tier, t.tier_weight);
             (rank, id, base + boost)

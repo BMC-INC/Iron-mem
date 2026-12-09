@@ -198,3 +198,22 @@ async fn isolated_worker_retrieves_without_cloud_credentials() -> anyhow::Result
     mock.abort();
     Ok(())
 }
+
+#[test]
+fn bounded_cli_limits() {
+    use clap::Parser;
+    for cmd in ["projects", "sessions", "search"] {
+        for limit in ["0", "10001", "-1", "nan"] {
+            let mut args = vec!["ironmem", cmd];
+            if cmd == "search" {
+                args.push("fixture");
+            }
+            let flag = format!("--limit={limit}");
+            args.push(&flag);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+    for limit in ["1", "10000"] {
+        assert!(Cli::try_parse_from(["ironmem", "projects", "--limit", limit]).is_ok());
+    }
+}

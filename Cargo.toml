@@ -36,6 +36,8 @@ sqlx-postgres = { version = "=0.9.1", features = ["any"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Validate built-in tool contracts without file or network reference resolution.
+jsonschema = { version = "0.65.0", default-features = false }
 
 # HTTP client (for Claude API)
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
