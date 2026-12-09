@@ -28,8 +28,10 @@ Network listeners:
 
 - The native runtime defaults to local SQLite. Content and evidence hashes use SHA-256. HTTPS provider clients use rustls. Its ring provider offers TLS 1.3 and TLS 1.2 with ephemeral key agreement and authenticated encryption. See the [dependency configuration](Cargo.toml) and [pinned dependency versions](Cargo.lock).
 - Purpose enforcement defaults to advisory mode with both key files unset. Strict remote attestations and operator confirmations are optional. They use HMAC-SHA-256 over a versioned message. Use separate, randomly generated keys of at least 32 bytes for these roles. Protect the files with operating-system access controls. See the [defaults](src/config.rs), [verification](src/purpose.rs) and [enforcement](src/egress.rs).
-- For an optional PostgreSQL server across a network, use a trusted server CA and `sslmode=verify-full`, and configure the server for SCRAM-SHA-256 authentication. SQLx's default `prefer` permits a plaintext fallback. A local SQLite installation has no database network connection.
+- For an optional PostgreSQL server across a network, use a trusted server CA and `sslmode=verify-full`, and configure the server for SCRAM-SHA-256 authentication. IronMem defaults remote URLs to `verify-full`. An explicit weaker URL mode can allow fallback. A local SQLite installation has no database network connection.
 - For remote MCP, the [optional gateway](deploy/cloudflare-gateway/README.md) delegates identity and public TLS to the operator’s edge service. Restrict the origin to its local interface or private network. Set the public TLS policy at the edge. The default CLI and stdio transport require no hosted gateway.
+
+See [credential storage and rotation](docs/reference.md#credential-files-and-rotation) for separate secret files and the PostgreSQL migration notes.
 
 ## Supported Versions
 

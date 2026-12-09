@@ -66,3 +66,135 @@ fn cli_input_inventory() {
         assert!(Cli::try_parse_from(["ironmem", "search", "needle", "--limit", invalid]).is_err());
     }
 }
+
+// Keep process-global settings and credentials out of this worker. In particular,
+// DATABASE_URL must never redirect a test to the operator's database.
+#[tokio::test]
+async fn isolated_worker_retrieves_without_cloud_credentials() -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    if std::env::var_os("IRONMEM_WORKER_FIXTURE").is_none() {
+        let dir = tempfile::tempdir()?;
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.env_clear().current_dir(dir.path());
+        for key in [
+            "PATH",
+            "SystemRoot",
+            "TMP",
+            "TEMP",
+            "TMPDIR",
+            "LLVM_PROFILE_FILE",
+            "ASAN_OPTIONS",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        let status = cmd
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("IRONMEM_WORKER_FIXTURE", "1")
+            .args([
+                "--exact",
+                "cli_inputs::isolated_worker_retrieves_without_cloud_credentials",
+                "--nocapture",
+            ])
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    anyhow::ensure!(std::env::var_os("DATABASE_URL").is_none());
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("worker.db");
+    let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let model_addr = model_listener.local_addr()?;
+    let model = axum::Router::new().route(
+        "/api/embed",
+        axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            let rows: Vec<_> = body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    if s.as_str().unwrap().contains("cobalt") {
+                        [1, 0, 0, 0]
+                    } else {
+                        [0, 1, 0, 0]
+                    }
+                })
+                .collect();
+            axum::Json(json!({"embeddings": rows}))
+        }),
+    );
+    let mock = tokio::spawn(async move { axum::serve(model_listener, model).await });
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let cfg: crate::config::Config = serde_json::from_value(json!({
+        "db_path":db, "port":port, "auto_dream":{"enabled":true},
+        "compression":{"mode":"local"},"multi_hop":{"enabled":true,"max_hops":2},
+        "embedding":{"provider":"ollama","model":"offline-fixture","ollama_url":format!("http://{model_addr}")}
+    }))?;
+    let server = tokio::spawn(super::run_server(cfg.clone(), None));
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            assert!(!server.is_finished());
+            if let Ok(res) = client.get(format!("{base}/status")).send().await {
+                let state: Value = res.error_for_status()?.json().await?;
+                assert_eq!(state["db_path"], json!(db));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    for text in [
+        "cobalt before migration",
+        "cobalt after migration",
+        "orange survey",
+    ] {
+        let saved: Value = client
+            .post(format!("{base}/remember"))
+            .json(&json!({"project":"lab","text":text,"kind":"fact"}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(saved["memory_id"].is_number());
+    }
+    super::run_embed(&cfg, Some("lab"), false, true).await?;
+    super::run_embed(&cfg, None, true, false).await?;
+    for (namespace, rerank) in [("local", true), ("local", false), ("separate", true)] {
+        let response: Value = client
+            .post(format!("{base}/context/evaluate"))
+            .json(
+                &json!({"project":"lab","query":"cobalt after migration","rerank":rerank,
+              "namespace":namespace,"limit":2,"pool":5,"purpose":{"project":"lab",
+              "request_id":uuid::Uuid::new_v4().to_string(),"namespace":namespace,
+              "task_type":"coding","action_risk":"low"}}),
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(
+            response.to_string().contains("cobalt"),
+            namespace == "local",
+            "{response}"
+        );
+    }
+    server.abort();
+    mock.abort();
+    Ok(())
+}

@@ -11,6 +11,10 @@ if [[ -n "${IRONMEM_TEST_POSTGRES_URL:-}" ]]; then
         postgres_foundations access_postgres assertions_postgres --ignored --test-threads=1
 fi
 cargo "+$toolchain" llvm-cov run --locked --branch --no-report -- eval --out target/eval-reports
+LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/Iron-mem-%p-%m.profraw" \
+    python3 scripts/test_offline_workflows.py target/llvm-cov-target/debug/ironmem
+LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/Iron-mem-%p-%m.profraw" \
+    python3 scripts/test_tls_rejection.py target/llvm-cov-target/debug/ironmem
 cargo "+$toolchain" llvm-cov report --json --output-path target/coverage.json
 python3 scripts/coverage.py target/coverage.json | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 python3 scripts/statement_coverage.py target/coverage.json | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"

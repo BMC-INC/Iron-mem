@@ -1183,8 +1183,7 @@ record-keeping (Art. 12) and transparency (Art. 13) obligations - see
 }
 ```
 
-All fields optional. Sensible defaults provided. `auth_token` is generated
-automatically the first time you run `ironmem serve` without `--no-auth`.
+Without a gateway or [credential file](#credential-files-and-rotation), the first authenticated `ironmem serve` generates and saves `auth_token`.
 The `embedding` block is optional; omit it and IronMem behaves exactly as before.
 The `rerank` block is off by default because it adds rerank work per query.
 The `auto_compress`/`scheduler` blocks are inert until you run `ironmem sweep`,
@@ -1556,3 +1555,42 @@ Contributions, issues, and feature requests are also highly welcome.
 Apache-2.0 © 2026 ExecLayer Inc
 
 **Maintainer:** [James Benton](https://github.com/BMC-INC)
+
+## Credential files and rotation
+
+The optional `credentials_file` setting points to a private JSON file. Relative
+paths resolve beside the settings file. Use a file owned by the service account
+with mode 0600 on Unix, or an equivalent account-only ACL on Windows. Do not
+commit that file. It can contain the following fields.
+
+| Field | Purpose |
+| --- | --- |
+| `auth_token` | Shared MCP bearer token |
+| `database_url` | PostgreSQL URL, including credentials when needed |
+| `neo4j_pass` | Password for the configured graph account |
+| `agent_tokens` | Object keyed by existing REST agent IDs, with one distinct secret per ID |
+
+Keep namespaces, agent identities and capabilities in settings. To move REST
+tokens out of settings, set each agent's inline `token` to an empty string and
+supply the complete `agent_tokens` map. Remove other corresponding inline
+secrets before enabling the file. Conflicting or missing agent mappings,
+unknown fields, unreadable files and overbroad Unix file permissions stop
+startup. DATABASE_URL still takes precedence. Provision a shared `auth_token`
+before running authenticated `serve` in file mode. Without a credential file,
+the first authenticated launch generates a token and saves it to the selected
+settings file. Read the token directly from private storage. Neither the
+server banner nor `ironmem config` prints it.
+
+Rotate values by replacing the private file atomically and restarting affected
+processes. Retire previous credentials at their issuer. The purpose attestation
+and confirmation keys retain separate key-file settings. Use your process
+manager's secret injection for hosted model credentials.
+
+## PostgreSQL transport
+
+For a remote database URL with no explicit SSL mode, IronMem now adds
+`sslmode=verify-full`. Deploy a trusted CA and use the certificate hostname
+before upgrading. A server that previously depended on implicit plaintext
+fallback will fail to connect. Explicit URL modes are honored, including
+less secure choices. Use them only in an isolated test environment.
+Loopback hosts and local socket connections retain driver defaults.
