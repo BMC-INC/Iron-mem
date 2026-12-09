@@ -33,6 +33,8 @@ supported session activity automatically; other clients use MCP tools or their
 own integration. The separate [Cursor plugin](https://github.com/BMC-INC/ironmem-cursor-plugin)
 provides guided recall and explicit, user-requested saving.
 
+[Governance](GOVERNANCE.md) · [Roadmap](docs/roadmap.md) · [Test results](docs/assurance.md) · [Security assurance](docs/security-assurance.md)
+
 ## Project status
 
 The source reports version **0.4.2**. Install from source using the instructions

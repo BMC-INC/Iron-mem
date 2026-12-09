@@ -44,6 +44,17 @@ jobs:
       - run: scripts/asan.sh
 
   coverage:
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ironmem_coverage
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
     if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -59,14 +70,13 @@ jobs:
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-llvm-cov@0.8.5
-      - run: |
-          set -euo pipefail
-          rustup component add llvm-tools-preview --toolchain stable
-          host=$(rustc +stable -vV | awk '/^host:/ {print $2}')
-          export LLVM_COV="$(rustc +stable --print sysroot)/lib/rustlib/$host/bin/llvm-cov"
-          export LLVM_PROFDATA="$(rustc "+$NIGHTLY" --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
-          cargo "+$NIGHTLY" llvm-cov --locked --branch --json --output-path target/coverage.json -- --show-output
-          python scripts/coverage.py target/coverage.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: rustup component add llvm-tools-preview --toolchain stable
+      - run: python scripts/check-advisories.py
+      - run: python scripts/test_statement_coverage.py
+      - run: scripts/measure-coverage.sh
+        env:
+          IRONMEM_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/ironmem_coverage
+      - run: scripts/test-staging.sh target/llvm-cov-target/debug/ironmem
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

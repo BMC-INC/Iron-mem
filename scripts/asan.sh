@@ -11,7 +11,7 @@ export RUSTFLAGS="-Zsanitizer=address -Cforce-frame-pointers=yes"
 export ASAN_OPTIONS=halt_on_error=1
 cargo "+$toolchain" test --locked --target "$host" --bin ironmem --no-run
 build="$CARGO_TARGET_DIR/$host/debug/build"
-for lib in libsqlite3.a libsqlite_vec0.a libzstd.a libtree-sitter.a libtree-sitter-rust.a 'libring_core_*_.a'; do
+for lib in libsqlite3.a libsqlite_vec0.a libzstd.a libtree-sitter.a libtree-sitter-rust.a 'libring_core_*_.a' 'libaws_lc_*_crypto.a'; do
     found=false
     for archive in "$build"/*/out/$lib; do
         [[ -f "$archive" ]] || continue

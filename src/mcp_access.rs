@@ -238,3 +238,30 @@ impl CloudflareAccess {
         Ok(keys)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{fixture, token};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn gateway_rejects_signed_malformed_time_claims() {
+        let (verifier, signer) = fixture();
+        let sign = |claims| token(&signer, "fixture", "fixture@example.com", claims);
+        let valid = sign(json!({}));
+        assert!(verifier.authenticate(Some(&valid)).await.is_some());
+
+        // A signed but malformed optional nbf must not be treated as absent.
+        for claims in [
+            json!({"nbf": "4102444800"}),
+            json!({"nbf": false}),
+            json!({"nbf": [1]}),
+            json!({"nbf": chrono::Utc::now().timestamp() + 600}),
+            json!({"exp": "4102444800"}),
+            json!({"exp": 0}),
+        ] {
+            let invalid = sign(claims);
+            assert!(verifier.authenticate(Some(&invalid)).await.is_none());
+        }
+    }
+}

@@ -38,3 +38,19 @@ Network listeners:
 | 0.4.x   | Yes       |
 
 We only support the latest release. Please update before reporting.
+
+## Handling a private report
+
+The maintainer acknowledges the reporter privately, records the affected
+versions, reproduces with synthetic data and assesses reachability and impact.
+Keep reproduction details in the private advisory until a fix or mitigation
+is available. If the report cannot be reproduced, request the missing context
+and explain the outcome to the reporter. For a confirmed issue, review other
+affected interfaces, implement the correction and test both the rejected case
+and legitimate use. Verify the candidate with platform and assurance checks.
+Coordinate publication of the advisory, affected versions, upgrade instructions
+and any workaround with the reporter. Ask how the reporter wants to be credited
+and honor requests for anonymity. Track remaining risk until resolved.
+
+See the [security assurance case](docs/security-assurance.md) for trust
+boundaries, tests, operating requirements and limitations.

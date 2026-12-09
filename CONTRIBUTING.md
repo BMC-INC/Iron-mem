@@ -29,3 +29,27 @@ Standard Rust formatting. Run `cargo fmt` before submitting. No warnings allowed
 ## Questions
 
 Use [Issues](https://github.com/BMC-INC/Iron-mem/issues) for general questions. For a suspected vulnerability, follow the [security policy](SECURITY.md).
+
+## Project decisions and delivery
+
+See [governance and responsibilities](GOVERNANCE.md) and the
+[roadmap through December 2027](docs/roadmap.md). Update the reference,
+examples and installation instructions when behavior changes. Track and fix
+stale instructions as defects. Use supported APIs and replace deprecated
+ones when compatible alternatives exist. Run the [assurance checks](docs/assurance.md)
+when changing native code or dependency versions.
+
+## Local developer setup
+
+On a POSIX development machine install stable Rust with rustfmt and Clippy,
+a C/C++ compiler, CMake, Python 3.12 or newer with venv, Node 22 or newer,
+npm and Make. From a clean checkout run `make dev`. This creates a Python
+environment in target/dev-tools, installs the Python client and test tools,
+installs locked gateway and TypeScript packages, builds the SDK and prepares
+the default Rust executable and tests. Activate it with
+`source target/dev-tools/bin/activate`. Run `make check`, then
+`npm test --prefix sdk/typescript` and `npm test --prefix deploy/cloudflare-gateway`.
+The default tests use local fixtures and need no cloud provider or model key.
+Use a disposable PostgreSQL 16 database for the optional integration tests.
+The [assurance instructions](docs/assurance.md) cover the separate nightly
+analysis toolchain. Production credentials are unnecessary.
