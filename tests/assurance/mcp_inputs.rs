@@ -124,6 +124,28 @@ async fn mcp_input_inventory() {
             covered.insert((name, field.clone()));
         }
     }
+    for invalid in [
+        json!(-1),
+        json!(0),
+        json!(10_001),
+        json!(u64::MAX),
+        json!(1.5),
+        json!("2"),
+        json!(null),
+        json!(true),
+    ] {
+        let request =
+            serde_json::from_value(json!({"name":"list_projects","arguments":{"limit":invalid}}))
+                .unwrap();
+        let error = server.dispatch_tool(request).await.unwrap_err();
+        assert!(error.message.contains("limit must be"), "{invalid}");
+    }
+    for valid in [1, 10_000] {
+        let request =
+            serde_json::from_value(json!({"name":"list_projects","arguments":{"limit":valid}}))
+                .unwrap();
+        assert!(server.dispatch_tool(request).await.is_ok());
+    }
     let total: usize = tools
         .iter()
         .map(|t| t.input_schema["properties"].as_object().unwrap().len())

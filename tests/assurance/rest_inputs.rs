@@ -97,7 +97,35 @@ async fn rest_input_matrix() {
         .await;
         assert!(result.is_object());
     }
+    for body in [
+        json!({"limit":-1}),
+        json!({"limit":0}),
+        json!({"limit":10001}),
+        json!({"limit":1.5}),
+    ] {
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/reflect")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert!(request(&app, "/api/projects?limit=10000", Value::Null)
+        .await
+        .is_array());
     for uri in [
+        "/context?project=matrix&limit=-1",
+        "/context?project=matrix&pool=10001",
+        "/context?project=matrix&pool=0",
+        "/skim?limit=18446744073709551615",
+        "/api/memories?limit=0",
+        "/api/sessions?limit=-1",
+        "/graph?entity=x&limit=10001",
+        "/snapshots?limit=10001",
         "/context?project=matrix&limit=bad",
         "/graph?entity=x&at=bad",
         "/api/projects?limit=1.5",

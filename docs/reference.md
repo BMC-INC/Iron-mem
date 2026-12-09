@@ -1556,6 +1556,18 @@ Apache-2.0 © 2026 ExecLayer Inc
 
 **Maintainer:** [James Benton](https://github.com/BMC-INC)
 
+## Result limits
+
+For REST requests and MCP tool calls, omit `limit` to use the operation's
+default. An explicit result count must be an integer between 1 and 10,000
+inclusive. The same range applies to the REST reranking `pool`. Individual
+operations may return fewer rows. For example, the graph window caps results
+at 500. REST rejects invalid query parameters with HTTP 400 and invalid JSON
+field values with HTTP 422. An omitted optional REST value or JSON null uses
+the default. MCP returns an invalid-parameters error for invalid counts,
+including explicit null and numeric strings. The separate MCP
+`max_summary_bytes` setting still permits zero to disable summary clipping.
+
 ## Credential files and rotation
 
 The optional `credentials_file` setting points to a private JSON file. Relative

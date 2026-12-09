@@ -2027,6 +2027,17 @@ impl IronMemServer {
         request: CallToolRequestParams,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
+        if let Some(limit) = args.get("limit") {
+            if !limit
+                .as_u64()
+                .is_some_and(|n| (1..=crate::server::MAX_REQUEST_ROWS).contains(&n))
+            {
+                return Err(ErrorData::invalid_params(
+                    "limit must be an integer from 1 to 10000",
+                    None,
+                ));
+            }
+        }
         let result = match request.name.as_ref() {
             "memory_diagnose" => self.handle_diagnose(&args).await,
             "memory_assertion" => self.handle_assertion(&args).await,
