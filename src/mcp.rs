@@ -2138,6 +2138,9 @@ pub async fn run_streamable_http(
 
 #[cfg(test)]
 mod tests {
+    mod input_matrix {
+        include!("../tests/assurance/mcp_inputs.rs");
+    }
     use super::*;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;

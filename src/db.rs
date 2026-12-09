@@ -1846,6 +1846,9 @@ impl Database {
 fn register_sqlite_vec() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
+    // SAFETY: sqlite-vec exports the SQLite extension entry point with C ABI.
+    // Its symbol is statically linked for the lifetime of every connection.
+    // SQLite supplies the callback arguments, including its API table.
     ONCE.call_once(|| unsafe {
         libsqlite3_sys::sqlite3_auto_extension(Some(std::mem::transmute(
             sqlite_vec::sqlite3_vec_init as *const (),
@@ -8205,6 +8208,48 @@ mod tests {
         let db = Database::new(&db_path_string).await?;
         db.migrate().await?;
         Ok((db, db_path_string))
+    }
+
+    // Exercise sqlite3_auto_extension on fresh connections, including rejected
+    // writes and searches. Keep the corpus deterministic for sanitizer replay.
+    #[tokio::test]
+    async fn sqlite_vec_mutated_blobs_preserve_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("boundary.db");
+        for dim in [1_usize, 3, 8, 17, 128, 384] {
+            let db = Database::new(&path.to_string_lossy()).await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE VIRTUAL TABLE corpus USING vec0(id INTEGER PRIMARY KEY, v float[{dim}])"
+            )))
+            .execute(&db.pool)
+            .await?;
+            let vector = (0..dim).map(|i| (i % 11) as f32 - 5.0).collect::<Vec<_>>();
+            let valid = crate::embedding_codec::encode(&vector);
+            sqlx::query("INSERT INTO corpus(id, v) VALUES (1, ?)")
+                .bind(valid.clone())
+                .execute(&db.pool)
+                .await?;
+            let search = "SELECT id FROM corpus WHERE v MATCH ? AND k = 1 ORDER BY distance";
+            for len in [0, 1, 3, valid.len() - 1, valid.len() + 1, valid.len() + 4] {
+                let mut mutation = valid.clone();
+                mutation.resize(len, 0xff);
+                for statement in ["INSERT INTO corpus(id, v) VALUES (2, ?)", search] {
+                    let result = sqlx::query(statement)
+                        .bind(mutation.clone())
+                        .fetch_all(&db.pool)
+                        .await;
+                    assert!(result.is_err(), "accepted {len} bytes for {dim} floats");
+                }
+                let ids: Vec<i64> = sqlx::query_scalar(search)
+                    .bind(valid.clone())
+                    .fetch_all(&db.pool)
+                    .await?;
+                assert_eq!(ids, [1]);
+            }
+            sqlx::query("DROP TABLE corpus").execute(&db.pool).await?;
+            db.pool.close().await;
+        }
+        Ok(())
     }
 
     #[tokio::test]

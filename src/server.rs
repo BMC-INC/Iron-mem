@@ -2397,6 +2397,9 @@ async fn api_list_sessions(
 
 #[cfg(test)]
 mod workbench_tests {
+    mod input_matrix {
+        include!("../tests/assurance/rest_inputs.rs");
+    }
     use super::*;
     use crate::sqlx;
     use axum::body::{to_bytes, Body};
