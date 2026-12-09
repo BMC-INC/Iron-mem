@@ -1308,7 +1308,7 @@ async fn async_main() -> Result<()> {
         Commands::Snapshot { action } => run_snapshot(&cfg, action).await?,
         Commands::Sync { action } => run_sync(&cfg, action).await?,
         Commands::Config => {
-            println!("{}", serde_json::to_string_pretty(&cfg)?);
+            println!("{}", cfg.display_settings()?);
         }
     }
 
@@ -1848,7 +1848,7 @@ async fn run_serve(mut cfg: config::Config, public: bool, no_auth: bool) -> Resu
         cfg.auth_token = None;
         None
     } else {
-        Some(cfg.ensure_auth_token())
+        Some(cfg.ensure_auth_token()?)
     };
 
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -1856,7 +1856,7 @@ async fn run_serve(mut cfg: config::Config, public: bool, no_auth: bool) -> Resu
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     println!("  Local:  http://127.0.0.1:{}/mcp", sse_port);
     match auth_token.as_deref() {
-        Some(token) => println!("  Auth:   Bearer {}", token),
+        Some(_) => println!("  Auth:   Bearer (read your configured token file or settings)"),
         None if gateway => println!("  Auth:   Cloudflare Access assertion"),
         None => println!("  Auth:   Disabled (--no-auth)"),
     }
@@ -1965,7 +1965,9 @@ async fn run_cloudflare_tunnel(port: u16, auth_token: Option<String>) {
                         println!("  Remote MCP setup:");
                         println!("    URL:   {}/mcp", url);
                         match auth_token.as_deref() {
-                            Some(token) => println!("    Auth:  Bearer {}", token),
+                            Some(_) => println!(
+                                "    Auth:  Bearer (read your configured token file or settings)"
+                            ),
                             None => println!("    Auth:  None"),
                         }
                         println!(
@@ -2031,7 +2033,9 @@ async fn run_cloudflare_tunnel(port: u16, auth_token: Option<String>) {
                         println!("  Remote MCP setup:");
                         println!("    URL:   {}/mcp", url);
                         match auth_token.as_deref() {
-                            Some(token) => println!("    Auth:  Bearer {}", token),
+                            Some(_) => println!(
+                                "    Auth:  Bearer (read your configured token file or settings)"
+                            ),
                             None => println!("    Auth:  None"),
                         }
                         println!(

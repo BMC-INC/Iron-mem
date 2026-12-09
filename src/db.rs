@@ -906,13 +906,43 @@ async fn migrate_contradictions(db: &Database) -> Result<()> {
     Ok(())
 }
 
+/// SQLx defaults to prefer, which can silently downgrade remote connections.
+/// Preserve explicit choices and local Unix socket/loopback development.
+fn postgres_transport(raw: &str) -> Result<String> {
+    let mut url =
+        reqwest::Url::parse(raw).map_err(|_| anyhow::anyhow!("invalid PostgreSQL URL"))?;
+    let mut hosts = vec![url.host_str().unwrap_or("").to_owned()];
+    let mut explicit = false;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "sslmode" | "ssl-mode" => {
+                anyhow::ensure!(!explicit, "duplicate PostgreSQL TLS mode");
+                explicit = true;
+            }
+            "host" | "hostaddr" => hosts.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    let local = |h: &str| {
+        h.eq_ignore_ascii_case("localhost")
+            || h.starts_with('/')
+            || h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+    if !explicit && !hosts.iter().all(|h| local(h)) {
+        url.query_pairs_mut().append_pair("sslmode", "verify-full");
+    }
+    Ok(url.into())
+}
+
 impl Database {
     pub async fn new(url: &str) -> Result<Self> {
         register_sqlite_vec();
         sqlx::any::install_default_drivers();
         let (db_url, backend) =
             if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-                (url.to_string(), Backend::Postgres)
+                (postgres_transport(url)?, Backend::Postgres)
             } else if url.starts_with("sqlite://") {
                 (url.to_string(), Backend::Sqlite)
             } else {
@@ -9905,5 +9935,35 @@ mod tests {
 
         let _ = std::fs::remove_file(path);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod postgres_transport_tests {
+    use super::postgres_transport;
+
+    #[test]
+    fn remote_postgres_verifies_certificates_by_default() {
+        for raw in [
+            "postgres://db.example.org/memory",
+            "postgresql://user:pass@db.example.org/memory?application_name=ironmem",
+            "postgres://localhost/test?hostaddr=192.0.2.10",
+            "postgres://localhost/test?host=db.example.org",
+            "postgres:///test",
+        ] {
+            let result = postgres_transport(raw).unwrap();
+            assert!(result.ends_with("sslmode=verify-full"));
+            assert!(result.starts_with(raw));
+        }
+        for raw in [
+            "postgres://127.0.0.1/test",
+            "postgres://[::1]/test",
+            "postgres://localhost/test?host=/tmp/socket",
+            "postgres://remote.example.org/test?ssl-mode=disable",
+            "postgres://remote.example.org/test?sslmode=verify-full",
+        ] {
+            assert_eq!(postgres_transport(raw).unwrap(), raw);
+        }
+        assert!(postgres_transport("postgres://db/test?sslmode=disable&ssl-mode=require").is_err());
     }
 }

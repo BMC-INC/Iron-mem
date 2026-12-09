@@ -9,6 +9,11 @@ use crate::provider::Provider;
 pub struct Config {
     #[serde(skip)]
     pub settings_file: Option<PathBuf>,
+    /// Optional secret-only JSON file, resolved beside the settings file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credentials_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) external_secrets: ExternalSecrets,
     pub port: u16,
     #[serde(default)]
     pub provider: Provider,
@@ -839,6 +844,8 @@ impl Default for Config {
         let provider = Provider::default();
         Self {
             settings_file: None,
+            credentials_file: None,
+            external_secrets: ExternalSecrets::default(),
             port: 37778,
             provider,
             model: provider.default_model().to_string(),
@@ -960,14 +967,18 @@ impl Config {
 
     /// Get or generate the auth token for SSE. Persists to settings on first generation.
     #[allow(dead_code)]
-    pub fn ensure_auth_token(&mut self) -> String {
+    pub fn ensure_auth_token(&mut self) -> Result<String> {
         if let Some(ref token) = self.auth_token {
-            return token.clone();
+            return Ok(token.clone());
         }
+        anyhow::ensure!(
+            self.credentials_file.is_none(),
+            "set auth_token in your credentials file before serving"
+        );
         let token = uuid::Uuid::new_v4().to_string();
         self.auth_token = Some(token.clone());
-        let _ = save(self);
-        token
+        save(self)?;
+        Ok(token)
     }
 }
 
@@ -991,6 +1002,143 @@ pub fn settings_path() -> PathBuf {
     ironmem_dir().join("settings.json")
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExternalSecrets {
+    auth: bool,
+    database: bool,
+    neo4j: bool,
+    agents: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialValues {
+    auth_token: Option<String>,
+    database_url: Option<String>,
+    neo4j_pass: Option<String>,
+    #[serde(default)]
+    agent_tokens: std::collections::BTreeMap<String, String>,
+}
+
+impl Config {
+    fn load_credentials(&mut self, settings: &std::path::Path) -> Result<()> {
+        let Some(file) = &self.credentials_file else {
+            return Ok(());
+        };
+        let path = settings
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(file);
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() <= 1024 * 1024,
+            "invalid credentials file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            anyhow::ensure!(
+                meta.permissions().mode() & 0o077 == 0,
+                "credentials file must be private (chmod 600)"
+            );
+        }
+        let mut values: CredentialValues = serde_json::from_reader(file)
+            .map_err(|_| anyhow::anyhow!("invalid credentials JSON"))?;
+        anyhow::ensure!(
+            values.auth_token.is_some()
+                || values.database_url.is_some()
+                || values.neo4j_pass.is_some()
+                || !values.agent_tokens.is_empty(),
+            "empty credentials file"
+        );
+        let valid = |v: &str| !v.trim().is_empty() && !v.chars().any(char::is_control);
+        if let Some(token) = values.auth_token {
+            anyhow::ensure!(
+                self.auth_token.is_none() && valid(&token),
+                "invalid or conflicting auth_token"
+            );
+            self.auth_token = Some(token);
+            self.external_secrets.auth = true;
+        }
+        if let Some(url) = values.database_url {
+            anyhow::ensure!(
+                self.database_url.is_none()
+                    && valid(&url)
+                    && (url.starts_with("postgres://") || url.starts_with("postgresql://")),
+                "invalid or conflicting database_url"
+            );
+            self.database_url = Some(url);
+            self.external_secrets.database = true;
+        }
+        if let Some(pass) = values.neo4j_pass {
+            anyhow::ensure!(
+                self.storage.neo4j_pass.is_empty() && valid(&pass),
+                "invalid or conflicting neo4j_pass"
+            );
+            self.storage.neo4j_pass = pass;
+            self.external_secrets.neo4j = true;
+        }
+        if !values.agent_tokens.is_empty() {
+            let mut unique = std::collections::BTreeSet::new();
+            for agent in &mut self.agent_keys {
+                let token = values
+                    .agent_tokens
+                    .remove(&agent.agent_id)
+                    .ok_or_else(|| anyhow::anyhow!("missing external agent token"))?;
+                anyhow::ensure!(
+                    agent.token.is_empty() && valid(&token) && unique.insert(token.clone()),
+                    "invalid, duplicate or conflicting agent token"
+                );
+                agent.token = token;
+            }
+            anyhow::ensure!(
+                values.agent_tokens.is_empty(),
+                "unrecognized agent in credentials file"
+            );
+            self.external_secrets.agents = true;
+        }
+        anyhow::ensure!(
+            self.agent_keys.iter().all(|a| valid(&a.token)),
+            "missing agent token"
+        );
+        Ok(())
+    }
+
+    fn without_secrets(&self, redact_all: bool) -> Self {
+        let mut clean = self.clone();
+        if redact_all || self.external_secrets.auth {
+            clean.auth_token = None;
+        }
+        if redact_all || self.external_secrets.database {
+            clean.database_url = None;
+        }
+        if redact_all || self.external_secrets.neo4j {
+            clean.storage.neo4j_pass.clear();
+        }
+        if redact_all || self.external_secrets.agents {
+            for agent in &mut clean.agent_keys {
+                agent.token.clear();
+            }
+        }
+        clean
+    }
+
+    pub fn display_settings(&self) -> Result<String> {
+        let mut clean = self.without_secrets(true);
+        for url in [
+            &mut clean.storage.qdrant_url,
+            &mut clean.storage.neo4j_url,
+            &mut clean.embedding.ollama_url,
+        ] {
+            if url.contains(['@', '?', '#']) {
+                *url = "[redacted]".into();
+            }
+        }
+        Ok(serde_json::to_string_pretty(&clean)?)
+    }
+}
+
 pub fn load() -> Result<Config> {
     let path = settings_path();
     let mut config = if !path.exists() {
@@ -1001,6 +1149,7 @@ pub fn load() -> Result<Config> {
         let raw = std::fs::read_to_string(&path)?;
         serde_json::from_str(&raw)?
     };
+    config.load_credentials(&path)?;
     config.apply_influence_runtime()?;
     config.working_set.validate()?;
     Ok(config)
@@ -1010,6 +1159,7 @@ pub fn load() -> Result<Config> {
 pub fn load_from(path: &std::path::Path) -> Result<Config> {
     let mut config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
     config.settings_file = Some(path.canonicalize()?);
+    config.load_credentials(path)?;
     config.apply_influence_runtime()?;
     config.working_set.validate()?;
     Ok(config)
@@ -1023,7 +1173,8 @@ pub fn save(config: &Config) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("settings path has no parent"))?;
     std::fs::create_dir_all(dir)?;
     let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-    temporary.write_all(serde_json::to_string_pretty(config)?.as_bytes())?;
+    temporary
+        .write_all(serde_json::to_string_pretty(&config.without_secrets(false))?.as_bytes())?;
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     Ok(())
@@ -1204,5 +1355,78 @@ mod tests {
         assert!(cfg.influence.require_purpose);
         assert!(cfg.influence.require_trusted_attestation);
         assert!(cfg.influence.fail_closed_on_policy_error);
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    #[test]
+    fn external_credentials_rotate_without_leaking_into_saved_or_displayed_settings() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut file = tempfile::NamedTempFile::new_in(tmp.path())?;
+        let settings = tmp.path().join("settings.json");
+        let secret = file
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let base = json!({"credentials_file":secret, "agent_keys":[{"agent_id":"a","token":"","namespaces":["work"]}]});
+        std::fs::write(&settings, base.to_string())?;
+        let mut values = json!({"auth_token":"private-mcp","agent_tokens":{"a":"private-agent"},"neo4j_pass":"private-graph","database_url":"postgres://private-db/memory"});
+        file.write_all(values.to_string().as_bytes())?;
+        let cfg = load_from(&settings)?;
+        assert_eq!(cfg.auth_token.as_deref(), Some("private-mcp"));
+        assert_eq!(cfg.storage.neo4j_pass, "private-graph");
+        assert_eq!(cfg.agent_keys[0].token, "private-agent");
+        assert_eq!(cfg.agent_keys[0].namespaces, ["work"]);
+        assert_eq!(
+            cfg.database_url.as_deref(),
+            Some("postgres://private-db/memory")
+        );
+        assert!(!cfg.display_settings()?.contains("private-"));
+        save(&cfg)?;
+        assert!(!std::fs::read_to_string(&settings)?.contains("private-"));
+        values["auth_token"] = json!("rotated");
+        std::fs::write(file.path(), values.to_string())?;
+        assert_eq!(load_from(&settings)?.auth_token.as_deref(), Some("rotated"));
+        for bad in [
+            json!({"auth_token":" "}),
+            json!({"agent_tokens":{"b":"other"}}),
+            json!({"unknown":"private-invalid"}),
+            json!({}),
+        ] {
+            std::fs::write(file.path(), bad.to_string())?;
+            assert!(!load_from(&settings)
+                .unwrap_err()
+                .to_string()
+                .contains("private-invalid"));
+        }
+        std::fs::write(file.path(), values.to_string())?;
+        let mut conflict = base.clone();
+        conflict["auth_token"] = json!("conflicting");
+        std::fs::write(&settings, conflict.to_string())?;
+        assert!(load_from(&settings).is_err());
+        std::fs::write(&settings, json!({"credentials_file":secret}).to_string())?;
+        std::fs::write(
+            file.path(),
+            json!({"neo4j_pass":"private-graph"}).to_string(),
+        )?;
+        assert!(load_from(&settings)?.ensure_auth_token().is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644))?;
+            assert!(load_from(&settings).is_err());
+        }
+        drop(file);
+        assert!(load_from(&settings).is_err());
+        Ok(())
     }
 }

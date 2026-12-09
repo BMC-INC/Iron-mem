@@ -72,7 +72,21 @@ scripts/asan.sh
 ```
 
 The [measurement script](../scripts/measure-coverage.sh) combines default
-tests and the deterministic evaluation. Set IRONMEM_TEST_POSTGRES_URL only
+tests, the deterministic evaluation and [offline CLI workflows](../scripts/test_offline_workflows.py).
+The latter use a disposable home, an isolated database and a private credentials
+file on Linux or macOS. They exercise recovery after a governed wipe, archived
+transcript backfill, graph edits, conflicting claims, policy version checks,
+scheduler shutdown and anonymous MCP rejection. The synthetic LoCoMo inputs
+check retrieval, checkpoint resumption and the full-context path in dry-run
+mode. They do not measure model accuracy. The REST worker test uses a loopback
+embedding fixture and checks retrieval across two namespaces without cloud keys.
+
+A [loopback TLS test](../scripts/test_tls_rejection.py) generates a temporary
+self-signed certificate for 127.0.0.1 using OpenSSL. It checks that the HTTPS
+embedding client and PostgreSQL in verify-full mode abort the handshake before
+application data is exchanged. Neither test contacts a hosted service.
+
+Set IRONMEM_TEST_POSTGRES_URL only
 for a disposable PostgreSQL database to include three additional tests, as
 in CI. The [statement estimator](../scripts/statement_coverage.py) maps Rust
 let declarations and expression statements to execution counts using LLVM
@@ -230,3 +244,12 @@ and the evaluation included gave 1,703/3,034 branch outcomes, 1,762/2,444
 function and closure entries and an estimated 4,641/6,420 statements (72.29%).
 The updated sanitizer run passed 351 unit tests and verified all seven native
 archive families including AWS-LC.
+
+### Offline workflow expansion, December 9, 2026
+
+The expanded macOS run passed 354 active unit tests, three process integration
+tests, three separate PostgreSQL cases and 72 deterministic evaluations.
+It measured 2,183/3,564 branch outcomes (61.25%), 2,487/3,124 function and
+closure entries (79.61%) and an estimated 5,243/6,479 statements (80.92%).
+The denominator includes 90 unmapped statements as misses. These are
+default-feature Rust results. Use the workflow log for the Linux measurement.
