@@ -13,6 +13,7 @@ One Rust executable provides a CLI, MCP server, REST API, and local workbench.
 
 [![CI](https://github.com/BMC-INC/Iron-mem/actions/workflows/rust.yml/badge.svg)](https://github.com/BMC-INC/Iron-mem/actions/workflows/rust.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17204/badge)](https://www.bestpractices.dev/projects/17204)
 
 [Install](#install) · [Connect an assistant](#mcp-setup) · [Reference](docs/reference.md) · [Evaluation](#benchmarks) · [Privacy](PRIVACY.md)
 

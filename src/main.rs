@@ -3499,3 +3499,7 @@ mod access_cli_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/assurance/cli_inputs.rs"]
+mod cli_inputs;
