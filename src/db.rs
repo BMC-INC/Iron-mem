@@ -3004,6 +3004,22 @@ pub const MEMORY_KINDS: &[&str] = &[
     "observation",
 ];
 
+pub fn validate_memory_labels(scope: &str, kind: &str) -> Result<()> {
+    anyhow::ensure!(
+        ["project", "user"]
+            .iter()
+            .any(|s| scope.trim().eq_ignore_ascii_case(s)),
+        "invalid scope"
+    );
+    anyhow::ensure!(
+        MEMORY_KINDS
+            .iter()
+            .any(|k| kind.trim().eq_ignore_ascii_case(k)),
+        "invalid kind"
+    );
+    Ok(())
+}
+
 /// Clamp an arbitrary kind string to the known set, case-insensitively.
 /// Anything unrecognized collapses to `session` (the safe default).
 pub fn clamp_kind(kind: &str) -> &'static str {
@@ -6546,7 +6562,10 @@ pub async fn record_memory_feedback(
 ) -> Result<i64> {
     let result = async {
         let now = Utc::now().timestamp();
-        let weight = weight.clamp(-2.0, 2.0);
+        anyhow::ensure!(
+            (-2.0..=2.0).contains(&weight),
+            "weight must be between -2 and 2"
+        );
         let id: i64 = match db.backend {
             Backend::Sqlite => {
                 let mut conn = db.pool.acquire().await?;
@@ -6772,6 +6791,14 @@ pub async fn curate_memory_edge_update(
     confidence: f64,
 ) -> Result<bool> {
     let result = async {
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&confidence),
+            "confidence must be between 0 and 1"
+        );
+        anyhow::ensure!(
+            !matches!((valid_from, valid_until), (Some(start), Some(end)) if end < start),
+            "valid_until precedes valid_from"
+        );
         let source_norm = normalize_graph_text(source);
         let relation_norm = normalize_relation(relation);
         let target_norm = normalize_graph_text(target);
@@ -6793,7 +6820,7 @@ pub async fn curate_memory_edge_update(
         .bind(target_norm)
         .bind(valid_from)
         .bind(valid_until)
-        .bind(confidence.clamp(0.0, 1.0))
+        .bind(confidence)
         .bind(edge_id)
         .execute(&db.pool)
         .await?;

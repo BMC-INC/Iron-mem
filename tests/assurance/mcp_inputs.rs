@@ -160,3 +160,64 @@ async fn mcp_input_inventory() {
     assert!(called.len() * 2 > tools.len() && covered.len() * 2 > total);
     close_and_remove_test_db(server, &path).await;
 }
+
+#[tokio::test]
+async fn rejects_malformed_fields_before_tool_execution() {
+    let (server, path) = test_server().await;
+    let project = "validation-fixture";
+    for (name, args) in [
+        (
+            "remember",
+            json!({"project":project, "text":"fixture", "source_type":"typo"}),
+        ),
+        (
+            "remember",
+            json!({"project":project, "text":"fixture", "trust_tier":"typo"}),
+        ),
+        (
+            "remember",
+            json!({"project":project, "text":"fixture", "classification":"typo"}),
+        ),
+        (
+            "remember",
+            json!({"project":project, "text":"fixture", "consent_state":"typo"}),
+        ),
+        (
+            "remember",
+            json!({"project":project, "text":"fixture", "scope":"typo"}),
+        ),
+        (
+            "remember",
+            json!({"project":project, "text":"fixture", "kind":"typo"}),
+        ),
+        (
+            "remember",
+            json!({"project":project, "text":"fixture", "classification":false}),
+        ),
+        (
+            "remember",
+            json!({"project":project, "text":"fixture", "legal_hold":"false"}),
+        ),
+        ("wipe_project", json!({"project":project, "confirm":17})),
+        ("wipe_project", json!({"project":project, "confrim":false})),
+        ("dream_memory", json!({"project":project, "dry_run":0})),
+        (
+            "list_memories",
+            json!({"project":project, "max_summary_bytes":1.0}),
+        ),
+        (
+            "memory_diagnose",
+            json!({"request":{"namespace":"local","project":project,"query":"x","budget_bytes":1999}}),
+        ),
+    ] {
+        let request = serde_json::from_value(json!({"name":name,"arguments":args})).unwrap();
+        let err = server.dispatch_tool(request).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{name}");
+    }
+    let stored: i64 = crate::sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+        .fetch_one(&server.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+    close_and_remove_test_db(server, &path).await;
+}

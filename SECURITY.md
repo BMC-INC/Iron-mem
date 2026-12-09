@@ -56,3 +56,5 @@ and honor requests for anonymity. Track remaining risk until resolved.
 
 See the [security assurance case](docs/security-assurance.md) for trust
 boundaries, tests, operating requirements and limitations.
+
+Public acknowledgments are recorded in [security report credits](docs/security-credits.md).

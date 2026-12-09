@@ -1,0 +1,40 @@
+name: Sign an existing release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: choice
+        required: true
+        description: Previously published version with a reviewed manifest
+        options: [v0.4.1, v0.4.2]
+permissions: {}
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare the published bytes and source against the reviewed manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          mkdir dist
+          gh release download "$TAG" -p 'ironmem-*.tar.gz' -p 'ironmem-*.zip' -p SHA256SUMS -D dist
+          cp "docs/releases/manifests/$TAG.json" dist/RELEASE.json
+          python3 scripts/release_manifest.py check "$TAG" dist dist/RELEASE.json
+      - uses: ./.github/actions/sign-release
+        with:
+          manifest: dist/RELEASE.json
+      - name: Attach only the manifest and its verified signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/RELEASE.json dist/RELEASE.json.sigstore.json

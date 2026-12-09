@@ -275,6 +275,7 @@ async fn require_agent_key(
 
 // POST /session/start
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionStartRequest {
     pub project: String,
 }
@@ -298,6 +299,7 @@ async fn session_start(
 
 // POST /session/end
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionEndRequest {
     pub session_id: String,
 }
@@ -360,6 +362,7 @@ async fn session_end(
 
 // POST /event
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventRequest {
     pub session_id: String,
     pub project: String,
@@ -394,6 +397,7 @@ async fn record_event(
 
 // POST /retrieve_original  (CCR: pull back the verbatim original)
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetrieveOriginalRequest {
     pub observation_id: Option<i64>,
     pub memory_id: Option<i64>,
@@ -503,6 +507,7 @@ async fn retrieve_original(
 
 // POST /remember  (Supermemory: store an explicit typed/scoped memory)
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RememberRequest {
     pub project: String,
     pub text: String,
@@ -565,14 +570,17 @@ async fn remember(
     };
     let scope = body.scope.as_deref().unwrap_or("project");
     let kind = body.kind.as_deref().unwrap_or("preference");
+    let invalid = |e: anyhow::Error| (StatusCode::BAD_REQUEST, e.to_string());
     let governance = crate::governance::MemoryGovernance {
         namespace: crate::governance::normalize_namespace(requested_namespace),
         source_type: crate::governance::parse_source_type(
             body.source_type.as_deref().unwrap_or("user_input"),
-        ),
+        )
+        .map_err(invalid)?,
         trust_tier: crate::governance::parse_trust_tier(
             body.trust_tier.as_deref().unwrap_or("high"),
-        ),
+        )
+        .map_err(invalid)?,
         writer_identity: agent_writer.or_else(|| {
             body.writer_identity
                 .as_deref()
@@ -583,16 +591,22 @@ async fn remember(
         parent_memory_id: None,
         classification: crate::governance::parse_classification(
             body.classification.as_deref().unwrap_or("internal"),
-        ),
+        )
+        .map_err(invalid)?,
         consent_state: body
             .consent_state
             .as_deref()
-            .and_then(crate::governance::parse_consent_state),
+            .map(crate::governance::parse_consent_state)
+            .transpose()
+            .map_err(invalid)?
+            .flatten(),
         residency: body.residency.clone(),
         retention_policy_id: body.retention_policy_id.clone(),
         expires_at: body.expires_at,
         legal_hold: body.legal_hold.unwrap_or(false),
     };
+    governance.validate().map_err(invalid)?;
+    crate::db::validate_memory_labels(scope, kind).map_err(invalid)?;
     let namespace = crate::governance::normalize_namespace(&governance.namespace);
 
     let memory_id = compress::remember_with_governance(
@@ -679,6 +693,7 @@ where
 
 // GET /corrections?project=&limit=  (mined error_solution memories)
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CorrectionsQuery {
     pub project: Option<String>,
     #[serde(default, deserialize_with = "request_size")]
@@ -708,6 +723,7 @@ async fn list_corrections(
 
 // GET /graph?entity=&project=&history=&at=&limit=  (temporal memory graph)
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphQuery {
     pub entity: String,
     pub project: Option<String>,
@@ -766,6 +782,7 @@ async fn memory_graph(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphEdgeUpdateRequest {
     pub source: String,
     pub relation: String,
@@ -817,6 +834,7 @@ async fn delete_graph_edge(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FeedbackRequest {
     pub memory_id: i64,
     pub project: String,
@@ -829,6 +847,12 @@ async fn record_feedback(
     State(state): State<Arc<AppState>>,
     Json(body): Json<FeedbackRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if body.weight.is_some_and(|x| !(-2.0..=2.0).contains(&x)) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "weight must be between -2 and 2".into(),
+        ));
+    }
     let id = db::record_memory_feedback(
         &state.db,
         body.memory_id,
@@ -843,6 +867,7 @@ async fn record_feedback(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReflectionRequest {
     pub project: Option<String>,
     pub dry_run: Option<bool>,
@@ -851,6 +876,7 @@ pub struct ReflectionRequest {
     pub limit: Option<i64>,
     /// Synthesis only: cap on the number of entity-groups the LLM is run over
     /// (bounds cost). Ignored by /reflect and /dream.
+    #[serde(default, deserialize_with = "request_size")]
     pub max_groups: Option<usize>,
 }
 
@@ -921,6 +947,7 @@ async fn code_relink() -> (StatusCode, &'static str) {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotCreateRequest {
     pub label: Option<String>,
     pub project: Option<String>,
@@ -937,6 +964,7 @@ async fn create_snapshot(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotListQuery {
     #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
@@ -976,11 +1004,13 @@ async fn get_memory_lineage(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InfluencePolicyQuery {
     pub namespace: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PutInfluencePolicyRequest {
     pub namespace: Option<String>,
     pub expected_version: u64,
@@ -1244,6 +1274,7 @@ async fn update_contradiction(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreSnapshotRequest {
     pub dry_run: Option<bool>,
 }
@@ -1262,6 +1293,7 @@ async fn restore_snapshot(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncQuery {
     pub project: Option<String>,
     pub after_lamport: Option<i64>,
@@ -1273,6 +1305,12 @@ async fn export_sync_events(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SyncQuery>,
 ) -> Result<Json<Vec<db::SyncEvent>>, (StatusCode, String)> {
+    if params.after_lamport.is_some_and(|clock| clock < 0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "sync cursor must be nonnegative".into(),
+        ));
+    }
     let events = crate::sync::export_events(
         &state.db,
         params.project.as_deref(),
@@ -1285,6 +1323,7 @@ async fn export_sync_events(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncPublishRequest {
     pub node_id: String,
     pub project: Option<String>,
@@ -1296,12 +1335,8 @@ async fn publish_sync_event(
     State(state): State<Arc<AppState>>,
     Json(body): Json<SyncPublishRequest>,
 ) -> Result<Json<crate::sync::PublishResult>, (StatusCode, String)> {
-    let payload = crate::sync::SyncPayload {
-        kind: body.op_type.clone(),
-        memory_id: body.payload.get("memory_id").and_then(|v| v.as_i64()),
-        edge_id: body.payload.get("edge_id").and_then(|v| v.as_i64()),
-        body: body.payload,
-    };
+    let payload = crate::sync::SyncPayload::from_body(&body.node_id, &body.op_type, body.payload)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let result = crate::sync::publish(
         &state.db,
         &body.node_id,
@@ -1316,6 +1351,7 @@ async fn publish_sync_event(
 
 // POST /compress  (manual trigger)
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompressRequest {
     pub session_id: String,
 }
@@ -1338,6 +1374,7 @@ async fn compress_session(
 
 // GET /context?project=&limit=&query=
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContextQuery {
     pub project: String,
     #[serde(default, deserialize_with = "request_size")]
@@ -1346,7 +1383,8 @@ pub struct ContextQuery {
     pub namespace: Option<String>,
     /// Per-request override for LLM reranking ("1"/"true"/"yes"/"on"). Absent ⇒
     /// fall back to the server's `rerank.enabled` config default.
-    pub rerank: Option<String>,
+    #[serde(default, deserialize_with = "request_bool")]
+    pub rerank: Option<bool>,
     /// Optional wide candidate pool for reranking experiments. Final output is
     /// still capped by `limit`; this only controls how many candidates the LLM
     /// may promote from.
@@ -1354,15 +1392,15 @@ pub struct ContextQuery {
     pub pool: Option<usize>,
 }
 
-/// Interpret a `?rerank=` value as a boolean opt-in. Accepts the common truthy
-/// spellings; `None` (param absent) leaves the decision to the config default.
-fn truthy(v: &Option<String>) -> Option<bool> {
-    v.as_deref().map(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+fn request_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(serde::de::Error::custom("invalid boolean")),
+    }
 }
 
 #[derive(Serialize)]
@@ -1383,6 +1421,7 @@ pub struct ContextResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvaluateContextRequest {
     pub project: String,
     pub query: Option<String>,
@@ -1548,7 +1587,7 @@ async fn get_context(
     Query(params): Query<ContextQuery>,
 ) -> Result<Json<ContextResponse>, (StatusCode, String)> {
     let limit = params.limit.unwrap_or(state.config.inject_limit as i64);
-    let rerank_on = truthy(&params.rerank).unwrap_or(state.config.rerank.enabled);
+    let rerank_on = params.rerank.unwrap_or(state.config.rerank.enabled);
     let namespace = crate::governance::normalize_namespace(
         params
             .namespace
@@ -1772,11 +1811,13 @@ async fn evaluate_context(
 
 // GET /skim?project=&limit=&global=
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkimQuery {
     pub project: Option<String>,
     #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
-    pub global: Option<String>,
+    #[serde(default, deserialize_with = "request_bool")]
+    pub global: Option<bool>,
     pub namespace: Option<String>,
 }
 
@@ -1795,7 +1836,7 @@ async fn get_skim(
     Query(params): Query<SkimQuery>,
 ) -> Result<Json<SkimResponse>, (StatusCode, String)> {
     let limit = params.limit.unwrap_or(state.config.inject_limit as i64 * 3);
-    let project = if truthy(&params.global).unwrap_or(false) {
+    let project = if params.global.unwrap_or(false) {
         None
     } else {
         params.project.as_deref()
@@ -1959,6 +2000,7 @@ async fn web_ui() -> Html<&'static str> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphWindowQuery {
     pub project: Option<String>,
     pub query: Option<String>,
@@ -2098,6 +2140,7 @@ impl From<db::MemoryMetaInfo> for EvidenceMetadata {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceQuery {
     pub namespace: Option<String>,
 }
@@ -2203,6 +2246,7 @@ async fn api_memory_evidence(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InfluenceSimulationRequest {
     #[serde(default = "default_namespace")]
     pub namespace: String,
@@ -2304,6 +2348,7 @@ async fn api_simulate_memory_influence(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoriesQuery {
     pub project: Option<String>,
     pub query: Option<String>,
@@ -2313,6 +2358,7 @@ pub struct MemoriesQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectsQuery {
     #[serde(default, deserialize_with = "request_size")]
     pub limit: Option<i64>,
@@ -2404,6 +2450,7 @@ async fn api_delete_memory(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionsQuery {
     pub project: Option<String>,
     #[serde(default, deserialize_with = "request_size")]

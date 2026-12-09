@@ -1,0 +1,22 @@
+name: Sign and verify a release manifest
+description: Bind a reviewed release to the GitHub Actions workflow identity with Sigstore
+inputs:
+  manifest:
+    description: Manifest path on this runner
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: v3.1.5
+    - name: Sign with an ephemeral key and verify the published identity
+      shell: bash
+      env:
+        MANIFEST: ${{ inputs.manifest }}
+      run: |
+        set -euo pipefail
+        cosign sign-blob --yes --bundle "${MANIFEST}.sigstore.json" "$MANIFEST"
+        cosign verify-blob --bundle "${MANIFEST}.sigstore.json" \
+          --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+          --certificate-oidc-issuer "https://token.actions.githubusercontent.com" "$MANIFEST"

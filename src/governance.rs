@@ -145,48 +145,51 @@ pub fn normalize_namespace(namespace: &str) -> String {
     })
 }
 
-pub fn parse_source_type(value: &str) -> MemorySourceType {
-    match value.trim().to_ascii_lowercase().as_str() {
+pub fn parse_source_type(value: &str) -> anyhow::Result<MemorySourceType> {
+    Ok(match value.trim().to_ascii_lowercase().as_str() {
         "user" | "user_input" => MemorySourceType::UserInput,
         "tool" | "tool_output" => MemorySourceType::ToolOutput,
         "agent" | "agent_generated" => MemorySourceType::AgentGenerated,
         "external" => MemorySourceType::External,
         "sync" | "sync_peer" => MemorySourceType::SyncPeer,
-        _ => MemorySourceType::Derived,
-    }
-}
-
-pub fn parse_trust_tier(value: &str) -> TrustTier {
-    crate::metrics::timed(crate::metrics::GovOp::TrustEval, || {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "high" => TrustTier::High,
-            "low" => TrustTier::Low,
-            "untrusted" => TrustTier::Untrusted,
-            _ => TrustTier::Medium,
-        }
+        "derived" => MemorySourceType::Derived,
+        _ => anyhow::bail!("invalid source_type"),
     })
 }
 
-pub fn parse_classification(value: &str) -> DataClassification {
-    match value.trim().to_ascii_lowercase().as_str() {
+pub fn parse_trust_tier(value: &str) -> anyhow::Result<TrustTier> {
+    crate::metrics::timed(crate::metrics::GovOp::TrustEval, || {
+        Ok(match value.trim().to_ascii_lowercase().as_str() {
+            "high" => TrustTier::High,
+            "low" => TrustTier::Low,
+            "untrusted" => TrustTier::Untrusted,
+            "medium" => TrustTier::Medium,
+            _ => anyhow::bail!("invalid trust_tier"),
+        })
+    })
+}
+
+pub fn parse_classification(value: &str) -> anyhow::Result<DataClassification> {
+    Ok(match value.trim().to_ascii_lowercase().as_str() {
         "public" => DataClassification::Public,
         "confidential" => DataClassification::Confidential,
         "restricted" => DataClassification::Restricted,
         "phi" => DataClassification::Phi,
         "pii" => DataClassification::Pii,
-        _ => DataClassification::Internal,
-    }
+        "internal" => DataClassification::Internal,
+        _ => anyhow::bail!("invalid classification"),
+    })
 }
 
-pub fn parse_consent_state(value: &str) -> Option<ConsentState> {
-    match value.trim().to_ascii_lowercase().as_str() {
+pub fn parse_consent_state(value: &str) -> anyhow::Result<Option<ConsentState>> {
+    Ok(match value.trim().to_ascii_lowercase().as_str() {
         "required" => Some(ConsentState::Required),
         "granted" => Some(ConsentState::Granted),
         "denied" => Some(ConsentState::Denied),
         "withdrawn" => Some(ConsentState::Withdrawn),
         "" | "none" => None,
-        _ => None,
-    }
+        _ => anyhow::bail!("invalid consent_state"),
+    })
 }
 
 pub fn source_type_str(value: MemorySourceType) -> &'static str {

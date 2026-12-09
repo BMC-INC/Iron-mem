@@ -142,3 +142,64 @@ async fn rest_input_matrix() {
         );
     }
 }
+
+#[tokio::test]
+async fn bad_remember_requests_never_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::Database::new(dir.path().join("governance.db").to_str().unwrap())
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    let app = router(AppState {
+        db: db.clone(),
+        config: Config::default(),
+        embedder: None,
+        store: Arc::new(crate::vectorstore::BruteForceStore),
+    });
+    for key in [
+        "source_type",
+        "trust_tier",
+        "classification",
+        "consent_state",
+        "kind",
+        "scope",
+        "clasification",
+    ] {
+        let mut body = json!({"project":"test","text":"test"});
+        body[key] = json!("unknown");
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/remember")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert!(
+            app.clone()
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status()
+                .is_client_error(),
+            "{key}"
+        );
+    }
+    for path in [
+        "/context?project=test&rerank=wrong",
+        "/skim?project=test&global=maybe",
+    ] {
+        let req = HttpRequest::builder()
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let count: i64 = crate::sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    db.pool.close().await;
+}

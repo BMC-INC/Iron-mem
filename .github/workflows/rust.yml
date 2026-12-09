@@ -43,6 +43,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check release verification and tamper detection
+        run: python scripts/test_release_manifest.py
+
       - name: Build
         run: cargo build --verbose
 

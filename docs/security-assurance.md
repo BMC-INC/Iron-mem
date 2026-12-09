@@ -44,3 +44,25 @@ settings private. File permissions, provider retention, TLS termination and
 backup custody remain operator responsibilities. An upstream advisory,
 a changed trust boundary or an incident warrants reviewing these arguments
 against the affected release.
+
+## Input validation
+
+MCP validates arguments against the advertised schema for all 27 tools before
+dispatch. Unknown fields, wrong types, missing required fields and invalid
+enumerations are rejected. Schemas are shipped with the executable. Clients
+cannot supply a schema or cause a network or filesystem schema lookup.
+The host checks result limits before converting them to native sizes.
+
+REST JSON and query extractors check declared types. The remember endpoint,
+MCP tool and CLI accept enumerated source types, trust tiers, classifications,
+consent states, scopes and memory kinds. Defaults apply when optional fields
+are omitted. A supplied unknown value is rejected before storage. REST also
+checks boolean query options, graph dates and confidence, and feedback weights.
+Memory text and tool output can contain arbitrary Unicode and are stored as
+data. SQL queries bind these values as parameters.
+
+The [CLI](../tests/assurance/cli_inputs.rs), [MCP](../tests/assurance/mcp_inputs.rs)
+and [REST](../tests/assurance/rest_inputs.rs) tests exercise the public entry
+points, including malformed requests and assertions that rejected writes leave
+no memory rows. Other controls and their tests are listed in the boundary table
+above, including checkpoint integrity, filesystem limits and gateway identity.
