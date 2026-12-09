@@ -1305,6 +1305,12 @@ async fn export_sync_events(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SyncQuery>,
 ) -> Result<Json<Vec<db::SyncEvent>>, (StatusCode, String)> {
+    if params.after_lamport.is_some_and(|clock| clock < 0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "sync cursor must be nonnegative".into(),
+        ));
+    }
     let events = crate::sync::export_events(
         &state.db,
         params.project.as_deref(),
@@ -1329,12 +1335,8 @@ async fn publish_sync_event(
     State(state): State<Arc<AppState>>,
     Json(body): Json<SyncPublishRequest>,
 ) -> Result<Json<crate::sync::PublishResult>, (StatusCode, String)> {
-    let payload = crate::sync::SyncPayload {
-        kind: body.op_type.clone(),
-        memory_id: body.payload.get("memory_id").and_then(|v| v.as_i64()),
-        edge_id: body.payload.get("edge_id").and_then(|v| v.as_i64()),
-        body: body.payload,
-    };
+    let payload = crate::sync::SyncPayload::from_body(&body.node_id, &body.op_type, body.payload)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let result = crate::sync::publish(
         &state.db,
         &body.node_id,

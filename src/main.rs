@@ -2266,12 +2266,7 @@ async fn run_sync(cfg: &config::Config, action: SyncCommands) -> Result<()> {
         } => {
             let parsed: serde_json::Value = serde_json::from_str(&payload)
                 .unwrap_or_else(|_| serde_json::json!({ "text": payload }));
-            let sync_payload = sync::SyncPayload {
-                kind: op.clone(),
-                memory_id: parsed.get("memory_id").and_then(|v| v.as_i64()),
-                edge_id: parsed.get("edge_id").and_then(|v| v.as_i64()),
-                body: parsed,
-            };
+            let sync_payload = sync::SyncPayload::from_body(&node, &op, parsed)?;
             let result =
                 sync::publish(&database, &node, project.as_deref(), &op, &sync_payload).await?;
             println!(

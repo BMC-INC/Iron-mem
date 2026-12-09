@@ -19,6 +19,30 @@ pub struct SyncPayload {
     pub body: serde_json::Value,
 }
 
+impl SyncPayload {
+    pub fn from_body(node: &str, kind: &str, body: serde_json::Value) -> Result<Self> {
+        anyhow::ensure!(
+            !node.trim().is_empty() && !kind.trim().is_empty(),
+            "node and operation must not be empty"
+        );
+        let id = |key: &str| {
+            body.get(key)
+                .map(|v| {
+                    v.as_i64()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| anyhow::anyhow!("{key} must be a positive integer"))
+                })
+                .transpose()
+        };
+        Ok(Self {
+            kind: kind.into(),
+            memory_id: id("memory_id")?,
+            edge_id: id("edge_id")?,
+            body,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PublishResult {
     pub event_id: String,
@@ -28,7 +52,13 @@ pub struct PublishResult {
 
 pub async fn next_lamport(db: &Database, project: Option<&str>) -> Result<i64> {
     let events = db::list_sync_events(db, project, 0, i64::MAX).await?;
-    Ok(events.iter().map(|e| e.lamport).max().unwrap_or(0) + 1)
+    events
+        .iter()
+        .map(|e| e.lamport)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("sync clock exhausted"))
 }
 
 pub async fn publish(
@@ -52,6 +82,16 @@ pub async fn publish(
 
 #[allow(dead_code)]
 pub async fn import_events(db: &Database, events: &[SyncEvent]) -> Result<usize> {
+    for e in events {
+        anyhow::ensure!(
+            !e.event_id.trim().is_empty()
+                && !e.node_id.trim().is_empty()
+                && !e.op_type.trim().is_empty()
+                && (1..i64::MAX).contains(&e.lamport),
+            "invalid sync event identity or clock"
+        );
+        serde_json::from_str::<serde_json::Value>(&e.payload)?;
+    }
     let mut inserted = 0;
     for event in events {
         if db::insert_sync_event(
@@ -77,12 +117,29 @@ pub async fn export_events(
     after_lamport: i64,
     limit: i64,
 ) -> Result<Vec<SyncEvent>> {
+    anyhow::ensure!(after_lamport >= 0, "sync cursor must be nonnegative");
     db::list_sync_events(db, project, after_lamport, limit).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_rejects_invalid_identifiers_but_preserves_freeform_metadata() {
+        use serde_json::json;
+        for value in [json!("1"), json!(-1), json!(0), json!(null)] {
+            assert!(
+                SyncPayload::from_body("node", "feedback", json!({"memory_id":value})).is_err()
+            );
+        }
+        assert!(SyncPayload::from_body(" ", "feedback", json!({})).is_err());
+        assert!(SyncPayload::from_body("node", "", json!({})).is_err());
+        let valid =
+            SyncPayload::from_body("node", "custom", json!({"edge_id":1,"other":[1,2]})).unwrap();
+        assert_eq!(valid.edge_id, Some(1));
+        assert_eq!(valid.body["other"], json!([1, 2]));
+    }
 
     #[tokio::test]
     async fn importing_same_event_is_idempotent() -> anyhow::Result<()> {
