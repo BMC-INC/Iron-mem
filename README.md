@@ -197,4 +197,4 @@ configuration with secrets removed, and a minimal example. See
 
 ## License
 
-[Apache-2.0](LICENSE). Maintained by [ExecLayer Inc.](https://github.com/BMC-INC).
+[Apache-2.0](LICENSE). Maintained by [ExecLayer Inc.](https://www.execlayer.io/).
