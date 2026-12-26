@@ -90,6 +90,12 @@ fn is_search(line: &str) -> bool {
             .any(|q| line.contains(q))
 }
 
+// Quotes request contiguous tokens. Search commands cannot corroborate a claim.
+pub fn quoted(query: &str) -> Option<&str> {
+    let text = query.trim().strip_prefix('"')?.strip_suffix('"')?.trim();
+    (!text.contains('"') && text.chars().any(char::is_alphanumeric)).then_some(text)
+}
+
 // Keep ordinary hyphenated prose in the fusion path. A part number inside
 // a question is a constraint even when the remaining words are common.
 pub fn identifier(query: &str) -> Option<&str> {
@@ -268,8 +274,9 @@ pub async fn sources(
     q: &str,
     limit: usize,
 ) -> Result<Vec<Memory>> {
-    let family = family_query(q);
-    let q = identifier(q).unwrap_or(q.trim());
+    let strict = quoted(q);
+    let family = strict.is_none() && family_query(q);
+    let q = strict.or_else(|| identifier(q)).unwrap_or(q.trim());
     if q.len() > 180
         || q.chars().filter(|c| c.is_alphanumeric()).count() < 3
         || !enabled(db).await?
@@ -281,6 +288,9 @@ pub async fn sources(
  WHERE iron_source_v2 MATCH $1 AND m.project=l.project AND l.namespace=$2 AND COALESCE(mm.namespace,'local')=$2 AND ($3 IS NULL OR m.project=$3)
  AND {ELIGIBLE} AND {} ORDER BY bm25(iron_source_v2,1.0,0.01), m.created_at DESC, s.rowid DESC LIMIT $4",scope("m.project"));
     let mut term = format!("\"{}\"", q.replace('"', "\"\""));
+    if strict.is_some() {
+        term.insert_str(0, "terms : ");
+    }
     if family {
         term.push('*');
     }
@@ -849,9 +859,22 @@ mod tests {
             db::search_all_memories(&db, "What about the FS-23 family?", 5).await?[0].id,
             mid
         );
+        assert_eq!(
+            sources(&db, "local", None, r#""word FS-23X""#, 5).await?[0].id,
+            mid
+        );
         let project = tmp.path().to_str().unwrap();
         let decoy = db::create_session(&db, project).await?;
         db::insert_memory(&db, project, &decoy, "FS module, unrelated test log", None).await?;
+        for (query, count) in [
+            (r#""FS unrelated""#, 0),
+            (r#""unrelated test""#, 1),
+            (r#""word FS-23X""#, 1),
+        ] {
+            let hits = crate::retrieval::hybrid_search(&db, None, &BruteForceStore, None, query, 5)
+                .await?;
+            assert_eq!(hits.len(), count);
+        }
         let hits =
             crate::retrieval::hybrid_search(&db, None, &BruteForceStore, None, "FS-23D", 5).await?;
         assert!(hits.is_empty());

@@ -54,6 +54,20 @@ class History(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_op(file=None, search="edit", **kwargs)
 
+    def test_out_of_order_recovery_never_promotes_old_text(self):
+        self.write(dict(self.row, text="current", updated=30))
+        latest = self.apply()
+        self.write(self.row)
+        self.assertEqual(self.run_op()["revisions"], 1)
+        self.apply()
+        self.assertEqual(self.run_op()["skipped"], 1)
+        self.assertFalse(self.search("original"))
+        self.write(dict(self.row, text="conflict"))
+        with self.assertRaises(ValueError):
+            self.run_op()
+        self.run_op(file=None, rollback=latest, apply=latest, approved=True)
+        self.assertEqual(self.search("original")[0]["updated"], 10)
+
     def test_redaction_failure_and_race(self):
         self.apply()
         self.write(dict(self.row, id="b", parent="start", text="password=unsafe offline"))

@@ -1454,11 +1454,7 @@ async fn run_server(mut cfg: config::Config, mcp_sse_bind: Option<String>) -> Re
     // (Wave 4) Load the cross-encoder reranker once at startup if selected. The
     // load is blocking (model download + ONNX init); on failure the rerank path
     // falls back to the LLM reranker.
-    if rest_cfg.rerank.enabled
-        && rest_cfg
-            .rerank
-            .backend
-            .eq_ignore_ascii_case("cross_encoder")
+    if rest_cfg.rerank.cross_encoder() && (rest_cfg.rerank.enabled || rest_cfg.rerank.local_only())
     {
         let model = rest_cfg.rerank.cross_encoder_model.clone();
         let _ = tokio::task::spawn_blocking(move || crate::reranker::init(&model)).await;

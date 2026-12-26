@@ -196,7 +196,14 @@ configuration with secrets removed, and a minimal example. See
 
 ## License
 
-[Apache-2.0](LICENSE). Maintained by [ExecLayer Inc.](https://github.com/BMC-INC).
+[Apache-2.0](LICENSE). Maintained by [ExecLayer Inc.](https://www.execlayer.io/).
+
+## Company chat capture
+
+See [company chat capture](docs/releases/capture-0.5.0.md) for the client
+matrix, approved export folders and managed conversation feeds. Existing
+MCP access alone cannot confirm that a chat reached storage. The sync
+commands run separately and leave your current connections in place.
 
 ## Tools and locations
 
@@ -220,6 +227,11 @@ search terms even though it stores no second copy of the transcript text.
 | Experimental context export | Python 3.14+ with compression.zstd on PATH, synthetic local SQLite fixture | `python3 scripts/test_ironmem_experience.py "$BIN"` |
 | Optional local embeddings | Cargo feature local-onnx, fastembed and ORT versions in Cargo.lock. IronMem owns the BGE small English v1.5 model cache under `$HOME/.ironmem/fastembed_cache` | `cargo build --release --locked --offline --features local-onnx` requires cached dependencies and ORT. Use an isolated, preseeded home when testing. |
 | Independent vector diagnostics | Optional Python 3.13 environment on PATH with NumPy 2.5.5, ONNX Runtime 1.23.2 and tokenizers 0.23.3. Read the pinned Xenova BGE small English v1.5 ONNX and tokenizer files from an isolated cache copy. No training data | `python3.13 -c 'import numpy, onnxruntime, tokenizers; print(numpy.__version__, onnxruntime.__version__, tokenizers.__version__)'` |
+| Managed chat sync | Python 3.12+ standard library on PATH. IronMem owns scripts/ironmem_sync.py and its local fixtures. Use private .imhistory files outside the repository | `python3 scripts/test_ironmem_sync.py` |
+| Blind relevance review | Python 3.12+ on PATH, scripts/ironmem_relevance.py and local delivered.txt reports from the Rust snapshot probe | `python3 scripts/test_ironmem_relevance.py` |
+| Local cross-encoder | Same Cargo feature and cache as BGE above. Tested with rozgo/bge-reranker-v2-m3 revision fbd57b17b4db111a9d16813bb08b4c804fac18e9 and Xenova/bge-small-en-v1.5 revision ea104dacec62c0de699686887e3f920caeb4f3e3 | `cargo test --locked --features local-onnx`. See [probe instructions](docs/releases/v0.5.0.md#offline-qualification). |
+| POSIX install rehearsal | GNU Make 3.81 or later, Bash and install on PATH. The root Makefile stages a disposable copy | `bash scripts/test-staging.sh "$BIN"` |
+| Standalone blob store | Rust and Cargo on PATH, independent lockfile in crates/ironmem-blob | `cargo test --locked --manifest-path crates/ironmem-blob/Cargo.toml` |
 | Editorial review | Sovereign Clean CLI on PATH | `sclean review --json README.md` |
 
 Set `BIN` to the development binary above. These commands need no model,

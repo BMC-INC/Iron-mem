@@ -2484,12 +2484,17 @@ async fn search_text_in_namespace(
     let limit = limit as usize;
     // FTS5 needs sanitizing; Postgres plainto_tsquery already parses safely.
     let original = query;
-    let query = if crate::reliability::enabled(db).await? {
-        crate::reliability::identifier(query).unwrap_or(query)
+    let indexed = crate::reliability::enabled(db).await?;
+    let phrase = crate::reliability::quoted(query).filter(|_| indexed);
+    let query = if indexed {
+        phrase
+            .or_else(|| crate::reliability::identifier(query))
+            .unwrap_or(query)
     } else {
         query
     };
     let match_query = match db.backend {
+        Backend::Sqlite if phrase.is_some() => format!(r#"summary : "{query}""#),
         Backend::Sqlite if query != original && crate::reliability::family_query(original) => {
             format!("{}*", fts5_match_query(query))
         }

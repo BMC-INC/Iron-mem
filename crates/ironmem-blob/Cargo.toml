@@ -1,0 +1,11 @@
+[package]
+name = "ironmem-blob"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Embedded storage for IronMem plain Zstandard blobs"
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+zstd = "0.14.3"

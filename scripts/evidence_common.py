@@ -28,13 +28,13 @@ class Fixture:
         self.project.mkdir(exist_ok=True)
         self.database = self.root / 'state.db'
         self.config = self.root / 'settings.json'
-        self.config.write_text(json.dumps({'db_path': str(self.database), 'assertions': {'enabled': True}}))
+        self.config.write_text(json.dumps({'db_path': str(self.database), 'embedding': {'provider': 'none'}, 'assertions': {'enabled': True}}))
         self.binary = str(Path(binary).resolve())
 
     def run(self, *args, timeout=120):
         started = time.perf_counter()
         result = subprocess.run([self.binary, '--config', str(self.config), *map(str, args)],
-                                env=clean_env(), cwd=self.project, capture_output=True, text=True, timeout=timeout)
+                                env=dict(clean_env(), HOME=str(self.root), USERPROFILE=str(self.root)), cwd=self.project, capture_output=True, text=True, timeout=timeout)
         if result.returncode:
             raise RuntimeError(f'{args[0]} failed: {result.stderr[-3000:]}')
         return result.stdout, (time.perf_counter() - started) * 1000

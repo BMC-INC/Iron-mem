@@ -650,6 +650,16 @@ pub struct RerankConfig {
     pub escalate_margin: f64,
 }
 
+impl RerankConfig {
+    pub fn local_only(&self) -> bool {
+        self.backend.eq_ignore_ascii_case("cross_encoder_only")
+    }
+
+    pub fn cross_encoder(&self) -> bool {
+        self.local_only() || self.backend.eq_ignore_ascii_case("cross_encoder")
+    }
+}
+
 impl Default for RerankConfig {
     fn default() -> Self {
         Self {
