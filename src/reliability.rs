@@ -927,11 +927,23 @@ mod tests {
             "memory_ledger",
             "extraction_receipts",
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER fail BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'interrupted'); END"))).execute(&db.pool).await?;
-            assert!(capture(&db, tmp.path(), "event", "Validated GX-82D")
+            // Keep schema changes on one connection. Other pool members can
+            // still cache the old trigger name while preparing the next DDL.
+            let mut ddl = db.pool.acquire().await?;
+            let fault = format!("interrupted_{table}");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'{fault}'); END"
+            )))
+            .execute(&mut *ddl)
+            .await?;
+            let error = capture(&db, tmp.path(), "event", "Validated GX-82D")
                 .await
-                .is_err());
-            sqlx::query("DROP TRIGGER fail").execute(&db.pool).await?;
+                .expect_err("capture should reach the injected failure");
+            assert!(format!("{error:#}").contains(&fault), "{error:#}");
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER fail_{table}")))
+                .execute(&mut *ddl)
+                .await?;
+            drop(ddl);
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
                 .fetch_one(&db.pool)
                 .await?;
