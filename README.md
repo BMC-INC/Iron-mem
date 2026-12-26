@@ -232,6 +232,7 @@ search terms even though it stores no second copy of the transcript text.
 | Local cross-encoder | Same Cargo feature and cache as BGE above. Tested with rozgo/bge-reranker-v2-m3 revision fbd57b17b4db111a9d16813bb08b4c804fac18e9 and Xenova/bge-small-en-v1.5 revision ea104dacec62c0de699686887e3f920caeb4f3e3 | `cargo test --locked --features local-onnx`. See [probe instructions](docs/releases/v0.5.0.md#offline-qualification). |
 | POSIX install rehearsal | GNU Make 3.81 or later, Bash and install on PATH. The root Makefile stages a disposable copy | `bash scripts/test-staging.sh "$BIN"` |
 | Standalone blob store | Rust and Cargo on PATH, independent lockfile in crates/ironmem-blob | `cargo test --locked --manifest-path crates/ironmem-blob/Cargo.toml` |
+| Release verification | GitHub CLI 2 on PATH, Cosign 3.1.5 from .github/actions/sign-release on the runner, Python 3.12 and scripts/release_manifest.py | `gh --version`, `cosign version`, `python3.12 scripts/test_release_manifest.py`. See [candidate and release verification](RELEASING.md). |
 | Editorial review | Sovereign Clean CLI on PATH | `sclean review --json README.md` |
 
 Set `BIN` to the development binary above. These commands need no model,
