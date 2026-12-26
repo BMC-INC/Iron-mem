@@ -1080,6 +1080,37 @@ pub async fn hybrid_search_in_namespace(
         .filter_map(|c| c.memory)
         .collect();
 
+    // With source search active a standalone hyphenated identifier is a
+    // phrase lookup. Do not turn a missing part number into graph neighbors
+    // or unrelated chunk hits for a short prefix. Free text keeps fusion.
+    let token = query.trim();
+    let exact_word = embedder.is_none()
+        && token.len() >= 3
+        && token.chars().all(char::is_alphanumeric)
+        && fts.len() >= limit;
+    if (crate::reliability::identifier(token).is_some() || exact_word)
+        && crate::reliability::enabled(db).await?
+    {
+        let allowed: HashSet<i64> = exclude_derived(db, fts.iter().map(|m| m.id).collect())
+            .await?
+            .into_iter()
+            .collect();
+        let result = fts
+            .into_iter()
+            .filter(|m| {
+                allowed.contains(&m.id)
+                    && crate::reliability::ordinary(&m.project)
+                    && project.is_none_or(|p| m.project == p)
+            })
+            .take(limit)
+            .collect();
+        crate::metrics::record_tier(
+            crate::metrics::RetrievalTier::T0LexicalExit,
+            started.elapsed(),
+        );
+        return Ok(result);
+    }
+
     let route = classify_query_route(query);
 
     // T0 lexical early exit (opt-in): a single-hop query whose top FTS hit
@@ -1347,9 +1378,10 @@ pub async fn hybrid_search_in_namespace(
     let (substantive, sources): (Vec<i64>, Vec<i64>) = candidates
         .into_iter()
         .filter(|id| {
-            by_id
-                .get(id)
-                .is_some_and(|memory| project.is_none_or(|project| memory.project == project))
+            by_id.get(id).is_some_and(|memory| {
+                crate::reliability::ordinary(&memory.project)
+                    && project.is_none_or(|project| memory.project == project)
+            })
         })
         .partition(|id| !crate::activity::is_source_summary(&by_id[id].summary));
     // If the only literal evidence for a bare term is a source record, surface
@@ -1370,6 +1402,8 @@ pub async fn hybrid_search_in_namespace(
         .filter_map(|id| by_id.remove(&id))
         .collect();
 
+    let evidence = crate::reliability::sources(db, namespace, project, query, limit).await?;
+    crate::reliability::promote(&mut out, evidence, query, limit);
     // Abstention guard: drop results that share too little of the query's
     // salient vocabulary. An empty result lets callers answer "I don't know"
     // instead of confidently citing a bad hit. Off by default.

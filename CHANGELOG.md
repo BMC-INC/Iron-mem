@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### [0.5.0 candidate](docs/releases/v0.5.0.md)
+
+- Keep known benchmark imports out of ordinary recall. Search verified transcripts through an optional SQLite index.
+- Record approved notes atomically. Add local recovery previews and an offline conversation archive for each account.
+- Show observed engineering activity separately from extracted facts. Test optional assistant capture and research context export on private fixtures.
+
+
 - CLI, REST and MCP reject unrecognized memory governance labels before storing
   a record. Clients that sent misspelled labels and relied on fallback values
   must correct the value or omit the optional field.

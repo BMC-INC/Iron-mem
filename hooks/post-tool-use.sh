@@ -21,17 +21,24 @@ SESSION_FILE="$(ironmem_state_file "$CLAUDE_SESSION_ID")" || exit 0
 SESSION_ID="$(tr -d '\r\n' < "$SESSION_FILE")"
 [[ -n "$SESSION_ID" ]] || exit 0
 
-# Build the event payload in Python, passing hook data via env to avoid quoting issues
-PAYLOAD="$(HOOK_DATA="$HOOK_INPUT" SESS_ID="$SESSION_ID" python3 -c "
-import json, os
+# Pipe large hooks on stdin. Environment values can exceed the OS limit.
+PAYLOAD="$(printf '%s' "$HOOK_INPUT" | SESS_ID="$SESSION_ID" python3 -c "
+import json, os, sys
 
-hook = json.loads(os.environ['HOOK_DATA'])
+hook = json.load(sys.stdin)
 session_id = os.environ['SESS_ID']
 
 project = hook.get('cwd', '')
 tool_name = hook.get('tool_name', 'unknown')
 tool_input = json.dumps(hook.get('tool_input', {}))[:2000]
 tool_output = json.dumps(hook.get('tool_response', {}))[:2000]
+if hook.get('hook_event_name') == 'Stop':
+    message = hook.get('last_assistant_message')
+    if os.getenv('IRONMEM_CAPTURE_ASSISTANT') != '1' or not isinstance(message, str) or not message.strip():
+        sys.exit(0)
+    tool_name = 'AssistantResponse'
+    tool_input = json.dumps({'role':'assistant','message':message[:2000], 'clipped':len(message)>2000})
+    tool_output = ''
 
 print(json.dumps({
     'session_id': session_id,

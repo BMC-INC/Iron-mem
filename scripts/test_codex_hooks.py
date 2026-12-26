@@ -46,6 +46,8 @@ def exercise(root, binary):
             payload["turn_id"] = turn
         if message:
             payload.update(tool_name="TaskUpdate", tool_input={"message": message}, tool_response="ok")
+        if event == "Stop" and message:
+            payload["last_assistant_message"] = message
         result = subprocess.run([HOOK], input=json.dumps(payload), text=True, capture_output=True,
                                 check=True, timeout=30, env=dict(env, IRONMEM_PORT="0") if unavailable else env)
         if unavailable:
@@ -107,11 +109,16 @@ def exercise(root, binary):
                 assert all(row[0] == str(project) for row in observations)
                 assert any(memory["summary"] in row[1] for row in observations)
                 assert not any(("bluefixture" if count == 2 else "amberfixture") in row[1] for row in observations)
+            env["IRONMEM_CAPTURE_ASSISTANT"] = "1"
+            hook("Stop", "standalone", "third", "proposalfixture")
+            env.pop("IRONMEM_CAPTURE_ASSISTANT")
+            turns = db.execute("SELECT input FROM observations WHERE tool='AssistantResponse'").fetchall()
+            assert len(turns) == 1 and json.loads(turns[0][0])["message"] == "proposalfixture"
             hook("SessionEnd", "a")
             hook("Stop", "a", "second")
             last = recall("retryfixture")
             assert last["summary"] == retry and last["session_id"] == active[0][0]
-            assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 3
+            assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 4
         assert legacy.read_text() == "legacy-session"
         assert not list((root / "state").glob("*.json"))
     finally:

@@ -36,6 +36,7 @@ mod provider;
 mod purpose;
 mod recovery;
 mod reflection;
+mod reliability;
 mod reranker;
 mod retrieval;
 mod server;
@@ -329,6 +330,28 @@ enum ContradictionCommands {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Archive approved stdin in the current workspace and local namespace
+    CaptureNote {
+        #[arg(long)]
+        event_id: String,
+    },
+    /// Preview or restore missing SQLite overviews from verified originals
+    RepairSkims {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Report capture and indexing health without migrating the database
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Count eligible transcripts. Use --apply to create or resume the local index
+    IndexSources {
+        #[arg(long, conflicts_with = "apply")]
+        retire: bool,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Explain retrieval, governance, source availability, access and context freshness
     Diagnose { request: String },
 
@@ -914,6 +937,37 @@ async fn async_main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if matches!(
+        cli.command,
+        Commands::RepairSkims { .. }
+            | Commands::IndexSources { .. }
+            | Commands::Doctor { .. }
+            | Commands::CaptureNote { .. }
+    ) {
+        let config = cli
+            .config
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Provide --config with an explicit local db_path"))?;
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(config)?)?;
+        let path = std::path::Path::new(raw["db_path"].as_str().unwrap_or(""));
+        anyhow::ensure!(
+            path.is_absolute()
+                && path.is_file()
+                && path.canonicalize()? == path
+                && !path.to_string_lossy().contains(['?', '#'])
+                && raw["database_url"].is_null()
+                && std::env::var_os("DATABASE_URL").is_none(),
+            "Expected existing, unaliased local db_path"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                path.metadata()?.nlink() == 1,
+                "Refusing hard-linked database"
+            );
+        }
+    }
     let cfg = match cli.config {
         Some(path) => config::load_from(&path)?,
         None => config::load()?,
@@ -923,7 +977,68 @@ async fn async_main() -> Result<()> {
     // MCP — sees the same selection.
     storage::set_storage_selection(storage::StorageSelection::from_config(&cfg));
 
+    if matches!(cli.command, Commands::Bench { .. })
+        || (matches!(
+            cli.command,
+            Commands::Search { .. } | Commands::SearchGlobal { .. }
+        ) && std::env::var("IRONMEM_INCLUDE_BENCHMARKS").as_deref() == Ok("1"))
+    {
+        reliability::research_mode();
+    }
     match cli.command {
+        Commands::CaptureNote { event_id } => {
+            use std::io::Read;
+            let mut note = String::new();
+            std::io::stdin().take(65537).read_to_string(&mut note)?;
+            anyhow::ensure!(
+                cfg.database_url.is_none()
+                    && std::env::var_os("DATABASE_URL").is_none()
+                    && std::path::Path::new(&cfg.db_path).is_file(),
+                "Expected existing local db_path"
+            );
+            let db = db::Database::new(&cfg.db_path).await?;
+            println!(
+                "{}",
+                reliability::capture(&db, &std::env::current_dir()?, &event_id, &note).await?
+            );
+        }
+        Commands::RepairSkims { apply } => {
+            let database = db::Database::new(&cfg.db_path).await?;
+            reliability::repair_skims(&database, apply).await?;
+        }
+        Commands::Doctor { json } => {
+            let url = cfg.db_path.clone();
+            anyhow::ensure!(
+                cfg.database_url.is_none() && std::env::var_os("DATABASE_URL").is_none(),
+                "Use explicit local db_path only"
+            );
+            anyhow::ensure!(
+                !url.contains("://") && std::path::Path::new(&url).is_file(),
+                "Doctor requires an existing local db_path"
+            );
+            let db = db::Database::new(
+                &db::sqlite_file_url(std::path::Path::new(&url)).replace("?mode=rwc", "?mode=ro"),
+            )
+            .await?;
+            reliability::doctor(&db, json).await?;
+        }
+        Commands::IndexSources { apply, retire } => {
+            let url = cfg.db_path.clone();
+            anyhow::ensure!(
+                cfg.database_url.is_none() && std::env::var_os("DATABASE_URL").is_none(),
+                "Use explicit local db_path only"
+            );
+            anyhow::ensure!(
+                !url.contains("://") && std::path::Path::new(&url).is_file(),
+                "Index requires an existing local db_path"
+            );
+            let db = db::Database::new(&url).await?;
+            if retire {
+                reliability::retire(&db).await?;
+            } else {
+                reliability::backfill(&db, apply).await?;
+            }
+        }
         Commands::Diagnose { request } => {
             let database = db::Database::new(&cfg.effective_database_url()).await?;
             database.migrate().await?;
@@ -3505,3 +3620,6 @@ mod access_cli_tests {
 #[cfg(test)]
 #[path = "../tests/assurance/cli_inputs.rs"]
 mod cli_inputs;
+
+#[cfg(test)]
+mod probe;

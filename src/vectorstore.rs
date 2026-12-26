@@ -83,6 +83,7 @@ impl VectorStore for BruteForceStore {
              FROM embeddings e JOIN memories m ON {id_col} = e.owner_id
              WHERE e.owner_type = 'memory' AND e.model = $1"
         );
+        sql.push_str(&format!(" AND {}", crate::reliability::scope("m.project")));
         if project.is_some() {
             sql.push_str(" AND m.project = $2");
         }
@@ -149,31 +150,36 @@ impl VectorStore for SqliteVecStore {
         k: usize,
     ) -> Result<Vec<(i64, f32)>> {
         let qblob = encode(query);
+        let ordinary = crate::reliability::scope("m.project");
         let rows: Vec<sqlx::any::AnyRow> = if let Some(p) = project {
-            sqlx::query(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT v.memory_id AS id, v.distance AS distance
                  FROM (SELECT memory_id, distance FROM vec_memories
                        WHERE embedding MATCH $1 AND k = $2 ORDER BY distance) v
                  JOIN memories m ON m.rowid = v.memory_id
-                 WHERE m.project = $3
-                 ORDER BY v.distance LIMIT $4",
-            )
+                 WHERE {ordinary} AND m.project = $3
+                 ORDER BY v.distance LIMIT $4"
+            )))
             .bind(qblob)
-            .bind(k as i64 * OVERFETCH)
+            .bind((k as i64 * OVERFETCH).min(4096))
             .bind(p)
             .bind(k as i64)
             .fetch_all(&db.pool)
             .await?
         } else {
-            sqlx::query(
-                "SELECT memory_id AS id, distance FROM vec_memories
-                 WHERE embedding MATCH $1 AND k = $2 ORDER BY distance",
-            )
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT v.memory_id AS id,v.distance AS distance FROM (SELECT memory_id,distance FROM vec_memories WHERE embedding MATCH $1 AND k = $2 ORDER BY distance) v JOIN memories m ON m.rowid=v.memory_id WHERE {ordinary} ORDER BY v.distance LIMIT $3")))
             .bind(qblob)
+            .bind((k as i64 * OVERFETCH).min(4096))
             .bind(k as i64)
             .fetch_all(&db.pool)
             .await?
         };
+        // The vec0 top-k window can consist entirely of excluded projects.
+        // Canonical embeddings also cover rows outside its 4096-neighbor cap.
+        if rows.len() < k {
+            return BruteForceStore.knn(db, project, query, _model, k).await;
+        }
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -250,23 +256,23 @@ impl VectorStore for PgVectorStore {
         k: usize,
     ) -> Result<Vec<(i64, f32)>> {
         let lit = pg_literal(query);
+        let ordinary = crate::reliability::scope("m.project");
         let rows: Vec<sqlx::any::AnyRow> = if let Some(p) = project {
-            sqlx::query(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT me.memory_id AS id, (me.embedding <=> $1::vector) AS distance
                  FROM memory_embeddings me JOIN memories m ON m.id = me.memory_id
-                 WHERE m.project = $2
-                 ORDER BY distance LIMIT $3",
-            )
+                 WHERE {ordinary} AND m.project = $2
+                 ORDER BY distance LIMIT $3"
+            )))
             .bind(lit)
             .bind(p)
             .bind(k as i64)
             .fetch_all(&db.pool)
             .await?
         } else {
-            sqlx::query(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT memory_id AS id, (embedding <=> $1::vector) AS distance
-                 FROM memory_embeddings ORDER BY distance LIMIT $2",
-            )
+                 FROM memory_embeddings JOIN memories m ON m.id=memory_id WHERE {ordinary} ORDER BY distance LIMIT $2")))
             .bind(lit)
             .bind(k as i64)
             .fetch_all(&db.pool)

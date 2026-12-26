@@ -5,10 +5,10 @@
 ironmem_hook_field() {
   local input="$1"
   local field="$2"
-  HOOK_DATA="$input" HOOK_FIELD="$field" python3 -c '
-import json, os
+  printf '%s' "$input" | HOOK_FIELD="$field" python3 -c '
+import json, os, sys
 try:
-    value = json.loads(os.environ.get("HOOK_DATA", "{}")).get(os.environ["HOOK_FIELD"], "")
+    value = json.load(sys.stdin).get(os.environ["HOOK_FIELD"], "")
     print(value if isinstance(value, str) else "")
 except Exception:
     print("")
