@@ -40,6 +40,13 @@ fn cli_input_inventory() {
                 args.push("7".into());
             }
         }
+        if cmd.get_name() == "index-sources" {
+            assert!(Cli::try_parse_from(&args).is_err());
+            let mut retire = path.clone();
+            retire.push("--retire".into());
+            assert!(Cli::try_parse_from(retire).is_ok());
+            args.retain(|a| a != "--retire");
+        }
         let parsed = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         assert_eq!(parsed.config.unwrap(), std::path::Path::new("fixture.json"));
         // Prevent misspellings from silently falling through to defaults.

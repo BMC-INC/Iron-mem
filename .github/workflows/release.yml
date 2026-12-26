@@ -2,6 +2,11 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      sign_candidate:
+        description: Sign a candidate on main without tagging or publishing
+        type: boolean
+        default: false
   push:
     tags:
       - "v*.*.*"
@@ -73,10 +78,43 @@ jobs:
           path: ironmem-${{ matrix.target }}.*
           if-no-files-found: error
 
+  candidate:
+    name: Sign candidate for review
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.sign_candidate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ironmem-*
+          merge-multiple: true
+          path: dist
+      - name: Bind candidate to the checked out commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          (cd dist && sha256sum -- ironmem-* > SHA256SUMS)
+          python3 scripts/release_manifest.py create "v$version" dist dist/CANDIDATE.json --candidate
+          python3 scripts/release_manifest.py check "v$version" dist dist/CANDIDATE.json --candidate
+      - uses: ./.github/actions/sign-release
+        with:
+          manifest: dist/CANDIDATE.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-candidate-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: Create GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write

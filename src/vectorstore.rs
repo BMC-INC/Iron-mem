@@ -83,6 +83,7 @@ impl VectorStore for BruteForceStore {
              FROM embeddings e JOIN memories m ON {id_col} = e.owner_id
              WHERE e.owner_type = 'memory' AND e.model = $1"
         );
+        sql.push_str(&format!(" AND {}", crate::reliability::scope("m.project")));
         if project.is_some() {
             sql.push_str(" AND m.project = $2");
         }
@@ -145,34 +146,60 @@ impl VectorStore for SqliteVecStore {
         db: &Database,
         project: Option<&str>,
         query: &[f32],
-        _model: &str,
+        model: &str,
         k: usize,
     ) -> Result<Vec<(i64, f32)>> {
         let qblob = encode(query);
+        let ordinary = crate::reliability::scope("m.project");
         let rows: Vec<sqlx::any::AnyRow> = if let Some(p) = project {
-            sqlx::query(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT v.memory_id AS id, v.distance AS distance
                  FROM (SELECT memory_id, distance FROM vec_memories
                        WHERE embedding MATCH $1 AND k = $2 ORDER BY distance) v
                  JOIN memories m ON m.rowid = v.memory_id
-                 WHERE m.project = $3
-                 ORDER BY v.distance LIMIT $4",
-            )
+                 WHERE {ordinary} AND m.project = $3
+                 ORDER BY v.distance LIMIT $4"
+            )))
             .bind(qblob)
-            .bind(k as i64 * OVERFETCH)
+            .bind((k as i64 * OVERFETCH).min(4096))
             .bind(p)
             .bind(k as i64)
             .fetch_all(&db.pool)
             .await?
         } else {
-            sqlx::query(
-                "SELECT memory_id AS id, distance FROM vec_memories
-                 WHERE embedding MATCH $1 AND k = $2 ORDER BY distance",
-            )
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT v.memory_id AS id,v.distance AS distance FROM (SELECT memory_id,distance FROM vec_memories WHERE embedding MATCH $1 AND k = $2 ORDER BY distance) v JOIN memories m ON m.rowid=v.memory_id WHERE {ordinary} ORDER BY v.distance LIMIT $3")))
             .bind(qblob)
+            .bind((k as i64 * OVERFETCH).min(4096))
             .bind(k as i64)
             .fetch_all(&db.pool)
             .await?
+        };
+        // A dense excluded neighborhood can exhaust the ANN window. Scan
+        // memories once in row order, probe the canonical embedding index,
+        // and keep the vectors in SQLite. CROSS JOIN fixes the loop order:
+        // the inverse plan seeks into FTS for every embedding.
+        let rows = if rows.len() < k {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "WITH scored AS MATERIALIZED (
+                   SELECT m.rowid AS id, vec_distance_cosine(e.embedding, $1) AS distance
+                   FROM memories m CROSS JOIN embeddings e
+                   WHERE {ordinary} AND ($2 IS NULL OR m.project = $2)
+                     AND e.owner_type='memory' AND e.owner_id=m.rowid AND e.model=$3
+                     AND e.dim=$4 AND length(e.embedding)=4*$4
+                 )
+                 SELECT id,distance FROM scored WHERE distance IS NOT NULL
+                 ORDER BY distance,id LIMIT $5"
+            )))
+            .bind(encode(query))
+            .bind(project)
+            .bind(model)
+            .bind(query.len() as i64)
+            .bind(k as i64)
+            .fetch_all(&db.pool)
+            .await?
+        } else {
+            rows
         };
         Ok(rows
             .into_iter()
@@ -250,23 +277,23 @@ impl VectorStore for PgVectorStore {
         k: usize,
     ) -> Result<Vec<(i64, f32)>> {
         let lit = pg_literal(query);
+        let ordinary = crate::reliability::scope("m.project");
         let rows: Vec<sqlx::any::AnyRow> = if let Some(p) = project {
-            sqlx::query(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT me.memory_id AS id, (me.embedding <=> $1::vector) AS distance
                  FROM memory_embeddings me JOIN memories m ON m.id = me.memory_id
-                 WHERE m.project = $2
-                 ORDER BY distance LIMIT $3",
-            )
+                 WHERE {ordinary} AND m.project = $2
+                 ORDER BY distance LIMIT $3"
+            )))
             .bind(lit)
             .bind(p)
             .bind(k as i64)
             .fetch_all(&db.pool)
             .await?
         } else {
-            sqlx::query(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT memory_id AS id, (embedding <=> $1::vector) AS distance
-                 FROM memory_embeddings ORDER BY distance LIMIT $2",
-            )
+                 FROM memory_embeddings JOIN memories m ON m.id=memory_id WHERE {ordinary} ORDER BY distance LIMIT $2")))
             .bind(lit)
             .bind(k as i64)
             .fetch_all(&db.pool)
@@ -523,6 +550,34 @@ mod tests {
                 .get("c");
         assert_eq!(remaining, 0);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn filtered_ann_window_uses_scoped_canonical_neighbors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Database::new(root.path().join("fixture.db").to_str().unwrap()).await?;
+        db.migrate().await?;
+        db.ensure_ann(2).await?;
+        let store = SqliteVecStore;
+        let q = [1., 0.];
+        let bench = "/benchmark/locomo/conv-26__hybrid";
+        let sid = create_session(&db, bench).await?;
+        for _ in 0..20 {
+            let id = insert_memory(&db, bench, &sid, "decoy", None).await?;
+            store.upsert(&db, id, "m", 2, &q).await?;
+        }
+        let sid = create_session(&db, "/p").await?;
+        let id = insert_memory(&db, "/p", &sid, "needle", None).await?;
+        BruteForceStore.upsert(&db, id, "m", 2, &[0.8, 0.6]).await?;
+        for project in [None, Some("/p")] {
+            let actual = store.knn(&db, project, &q, "m", 2).await?;
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0].0, id);
+            assert!((actual[0].1 - 0.8).abs() < 0.0001);
+        }
+        assert!(store.knn(&db, Some("/wrong"), &q, "m", 2).await?.is_empty());
+        assert!(store.knn(&db, None, &q, "another", 2).await?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

@@ -2037,13 +2037,22 @@ pub async fn observation_count_for_session(db: &Database, session_id: &str) -> R
     Ok(row.get("cnt"))
 }
 
+fn recall_sql(db: &Database, template: &'static str) -> sqlx::AssertSqlSafe<String> {
+    let field = match db.backend {
+        Backend::Sqlite => "memories.project",
+        Backend::Postgres => "m.project",
+    };
+    sqlx::AssertSqlSafe(template.replace("/*ordinary*/", &crate::reliability::scope(field)))
+}
+
 pub async fn list_sweep_candidates(
     db: &Database,
     idle_before_ts: i64,
     min_observations: i64,
     limit: i64,
 ) -> Result<Vec<SweepCandidate>> {
-    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(
+    let ordinary = crate::reliability::scope("s.project");
+    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT s.id AS session_id,
                 s.project,
                 s.started_at,
@@ -2054,14 +2063,14 @@ pub async fn list_sweep_candidates(
                 COUNT(o.id) AS observation_count
          FROM sessions s
          LEFT JOIN observations o ON o.session_id = s.id
-         WHERE s.compressed = 0
+         WHERE {ordinary} AND s.compressed = 0
          GROUP BY s.id, s.project, s.started_at, s.ended_at, s.compressed
          HAVING COUNT(o.id) > 0
             AND (COUNT(o.id) >= $1
                  OR COALESCE(MAX(o.created_at), s.ended_at, s.started_at) <= $2)
          ORDER BY last_activity_at ASC, s.started_at ASC
-         LIMIT $3",
-    )
+         LIMIT $3"
+    )))
     .bind(min_observations.max(0))
     .bind(idle_before_ts)
     .bind(limit.max(0))
@@ -2175,7 +2184,7 @@ pub async fn list_dream_candidates(
                 LEFT JOIN sessions s ON s.id = memories.session_id
                 LEFT JOIN memory_meta mm ON mm.memory_id = memories.rowid
                 WHERE COALESCE(mm.namespace, 'local') = 'local'
-                  AND mm.tombstoned_at IS NULL
+                  AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                   AND (mm.expires_at IS NULL OR mm.expires_at > $1)
                 GROUP BY memories.project
              ) p
@@ -2200,7 +2209,7 @@ pub async fn list_dream_candidates(
                 LEFT JOIN sessions s ON s.id = m.session_id
                 LEFT JOIN memory_meta mm ON mm.memory_id = m.id
                 WHERE COALESCE(mm.namespace, 'local') = 'local'
-                  AND mm.tombstoned_at IS NULL
+                  AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                   AND (mm.expires_at IS NULL OR mm.expires_at > $1)
                 GROUP BY m.project
              ) p
@@ -2216,7 +2225,7 @@ pub async fn list_dream_candidates(
              LIMIT $3"
         }
     };
-    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(query_str)
+    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(recall_sql(db, query_str))
         .bind(now)
         .bind(due_before_ts)
         .bind(limit.max(0))
@@ -2258,18 +2267,38 @@ pub async fn insert_memory(
     tags: Option<&str>,
 ) -> Result<i64> {
     let result = async {
+        let mut tx = begin_write(db).await?;
+        let (memory_id, _) =
+            insert_in_transaction(db, &mut tx, project, session_id, summary, tags).await?;
+        tx.commit().await?;
+        Ok(memory_id)
+    }
+    .await;
+    if let Err(error) = crate::hooks::invalidate_generated_files(db).await {
+        tracing::warn!(%error, "Memory changed but generated context invalidation failed");
+    }
+    result
+}
+
+pub(crate) async fn insert_in_transaction(
+    db: &Database,
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    project: &str,
+    session_id: &str,
+    summary: &str,
+    tags: Option<&str>,
+) -> Result<(i64, String)> {
     let now = Utc::now().timestamp();
 
     // Publish the row, relational parent and evidence root in one transaction.
     // Otherwise a concurrent startup migration can repair the half-published row.
-    let mut tx = begin_write(db).await?;
     let memory_id = match db.backend {
         Backend::Sqlite => {
             let row = sqlx::query("UPDATE memory_identity_highwater SET maximum=MAX(maximum,COALESCE((SELECT MAX(rowid) FROM memories),0),COALESCE((SELECT MAX(memory_id) FROM memory_meta),0))+1 WHERE singleton=1 RETURNING maximum")
-                .fetch_one(&mut *tx).await?;
+                .fetch_one(&mut **tx).await?;
             let id: i64 = row.get("maximum");
             sqlx::query("INSERT INTO memories(rowid,project,session_id,summary,tags,created_at) VALUES($1,$2,$3,$4,$5,$6)")
-                .bind(id).bind(project).bind(session_id).bind(summary).bind(tags).bind(now).execute(&mut *tx).await?;
+                .bind(id).bind(project).bind(session_id).bind(summary).bind(tags).bind(now).execute(&mut **tx).await?;
             id
         }
         Backend::Postgres => {
@@ -2285,7 +2314,7 @@ pub async fn insert_memory(
             .bind(now)
             .bind(summary)
             .bind(tags)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
             row.get("id")
         }
@@ -2318,17 +2347,15 @@ pub async fn insert_memory(
     sqlx::query(
         "INSERT INTO memory_meta(memory_id,importance,created_at,evidence_root_id,derivation_depth)
          VALUES($1,0.5,$2,$3,0)",
-    ).bind(memory_id).bind(now).bind(&root).execute(&mut *tx).await?;
+    )
+    .bind(memory_id)
+    .bind(now)
+    .bind(&root)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("INSERT INTO memory_evidence_roots(memory_id,evidence_root_id,role,created_at) VALUES($1,$2,'primary',$3)")
-        .bind(memory_id).bind(&root).bind(now).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(memory_id)
-
-    }.await;
-    if let Err(error) = crate::hooks::invalidate_generated_files(db).await {
-        tracing::warn!(%error, "Memory changed but generated context invalidation failed");
-    }
-    result
+        .bind(memory_id).bind(&root).bind(now).execute(&mut **tx).await?;
+    Ok((memory_id, record_hash))
 }
 
 pub async fn get_recent_memories(db: &Database, project: &str, limit: i64) -> Result<Vec<Memory>> {
@@ -2350,7 +2377,7 @@ pub async fn get_recent_memories_in_namespace(
              LEFT JOIN memory_meta mm ON mm.memory_id = memories.rowid
              WHERE memories.project = $1
                AND COALESCE(mm.namespace, 'local') = $2
-               AND mm.tombstoned_at IS NULL
+               AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                AND (mm.expires_at IS NULL OR mm.expires_at > $3)
              ORDER BY memories.created_at DESC LIMIT $4"
         }
@@ -2360,13 +2387,13 @@ pub async fn get_recent_memories_in_namespace(
              LEFT JOIN memory_meta mm ON mm.memory_id = m.id
              WHERE m.project = $1
                AND COALESCE(mm.namespace, 'local') = $2
-               AND mm.tombstoned_at IS NULL
+               AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                AND (mm.expires_at IS NULL OR mm.expires_at > $3)
              ORDER BY m.created_at DESC LIMIT $4"
         }
     };
 
-    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(query_str)
+    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(recall_sql(db, query_str))
         .bind(project)
         .bind(namespace)
         .bind(now)
@@ -2396,6 +2423,13 @@ pub async fn get_recent_memories_in_namespace(
 /// OR them for keyword recall; the vector side + RRF fusion handle precision.
 /// Returns an empty string when the input has no word characters.
 fn fts5_match_query(raw: &str) -> String {
+    let token = raw.trim();
+    if !token.contains(char::is_whitespace)
+        && token.contains(['-', '/', '.', '_'])
+        && token.chars().any(char::is_alphanumeric)
+    {
+        return format!("\"{}\"", token.replace('"', "\"\""));
+    }
     raw.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(|t| format!("\"{t}\""))
@@ -2449,7 +2483,21 @@ async fn search_text_in_namespace(
     }
     let limit = limit as usize;
     // FTS5 needs sanitizing; Postgres plainto_tsquery already parses safely.
+    let original = query;
+    let indexed = crate::reliability::enabled(db).await?;
+    let phrase = crate::reliability::quoted(query).filter(|_| indexed);
+    let query = if indexed {
+        phrase
+            .or_else(|| crate::reliability::identifier(query))
+            .unwrap_or(query)
+    } else {
+        query
+    };
     let match_query = match db.backend {
+        Backend::Sqlite if phrase.is_some() => format!(r#"summary : "{query}""#),
+        Backend::Sqlite if query != original && crate::reliability::family_query(original) => {
+            format!("{}*", fts5_match_query(query))
+        }
         Backend::Sqlite => fts5_match_query(query),
         Backend::Postgres => query.to_string(),
     };
@@ -2468,7 +2516,7 @@ async fn search_text_in_namespace(
              WHERE memories MATCH $1
                AND ($2 IS NULL OR memories.project = $2)
                AND COALESCE(mm.namespace, 'local') = $3
-               AND mm.tombstoned_at IS NULL
+               AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                AND (mm.expires_at IS NULL OR mm.expires_at > $4)
              ORDER BY bm25(memories, 0.0, 0.0, 1.0, 2.0), memories.created_at DESC, memories.rowid DESC"
         }
@@ -2479,7 +2527,7 @@ async fn search_text_in_namespace(
              WHERE m.search_vector @@ plainto_tsquery($1)
                AND (CAST($2 AS TEXT) IS NULL OR m.project = $2)
                AND COALESCE(mm.namespace, 'local') = $3
-               AND mm.tombstoned_at IS NULL
+               AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                AND (mm.expires_at IS NULL OR mm.expires_at > $4)
              ORDER BY ts_rank(m.search_vector, plainto_tsquery($1)) DESC,
                       m.created_at DESC,
@@ -2487,7 +2535,8 @@ async fn search_text_in_namespace(
         }
     };
 
-    let mut rows = sqlx::query(query_str)
+    let evidence = crate::reliability::sources(db, &namespace, project, original, limit).await?;
+    let mut rows = sqlx::query(recall_sql(db, query_str))
         .bind(match_query)
         .bind(project)
         .bind(namespace)
@@ -2514,11 +2563,12 @@ async fn search_text_in_namespace(
         } else {
             memories.push(memory);
             if memories.len() == limit {
-                return Ok(memories);
+                break;
             }
         }
     }
     memories.extend(sources.into_iter().take(limit - memories.len()));
+    crate::reliability::promote(&mut memories, evidence, query, limit);
     Ok(memories)
 }
 
@@ -2533,7 +2583,7 @@ pub async fn list_projects(db: &Database, limit: i64) -> Result<Vec<ProjectSumma
              LEFT JOIN sessions s ON s.id = memories.session_id
              LEFT JOIN memory_meta mm ON mm.memory_id = memories.rowid
              WHERE COALESCE(mm.namespace, 'local') = 'local'
-               AND mm.tombstoned_at IS NULL
+               AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                AND (mm.expires_at IS NULL OR mm.expires_at > $1)
              GROUP BY memories.project
              ORDER BY last_activity DESC
@@ -2547,14 +2597,14 @@ pub async fn list_projects(db: &Database, limit: i64) -> Result<Vec<ProjectSumma
              LEFT JOIN sessions s ON s.id = m.session_id
              LEFT JOIN memory_meta mm ON mm.memory_id = m.id
              WHERE COALESCE(mm.namespace, 'local') = 'local'
-               AND mm.tombstoned_at IS NULL
+               AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                AND (mm.expires_at IS NULL OR mm.expires_at > $1)
              GROUP BY m.project
              ORDER BY last_activity DESC
              LIMIT $2"
         }
     };
-    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(query_str)
+    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(recall_sql(db, query_str))
         .bind(now)
         .bind(limit)
         .fetch_all(&db.pool)
@@ -2808,7 +2858,7 @@ pub async fn get_all_memories_in_namespace(
              FROM memories
              LEFT JOIN memory_meta mm ON mm.memory_id = memories.rowid
              WHERE COALESCE(mm.namespace, 'local') = $1
-               AND mm.tombstoned_at IS NULL
+               AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                AND (mm.expires_at IS NULL OR mm.expires_at > $2)
              ORDER BY memories.created_at DESC LIMIT $3"
         }
@@ -2817,13 +2867,13 @@ pub async fn get_all_memories_in_namespace(
              FROM memories m
              LEFT JOIN memory_meta mm ON mm.memory_id = m.id
              WHERE COALESCE(mm.namespace, 'local') = $1
-               AND mm.tombstoned_at IS NULL
+               AND /*ordinary*/ AND mm.tombstoned_at IS NULL
                AND (mm.expires_at IS NULL OR mm.expires_at > $2)
              ORDER BY m.created_at DESC LIMIT $3"
         }
     };
 
-    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(query_str)
+    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(recall_sql(db, query_str))
         .bind(namespace)
         .bind(now)
         .bind(limit)
@@ -5264,6 +5314,7 @@ pub async fn memories_for_entity(
     entity: &str,
     limit: usize,
 ) -> Result<Vec<i64>> {
+    let ordinary = crate::reliability::scope("m.project");
     let needle = entity.trim().to_lowercase();
     if needle.chars().count() < 3 {
         return Ok(Vec::new());
@@ -5277,7 +5328,7 @@ pub async fn memories_for_entity(
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {id_col} AS id, m.created_at AS ca
                  FROM memories m JOIN memory_entities me ON me.memory_id = {id_col}
-                 WHERE me.entity = $1 AND m.project = $2
+                 WHERE {ordinary} AND me.entity = $1 AND m.project = $2
                  GROUP BY {id_col}, m.created_at
                  ORDER BY ca DESC LIMIT $3"
             )))
@@ -5291,7 +5342,7 @@ pub async fn memories_for_entity(
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {id_col} AS id, m.created_at AS ca
                  FROM memories m JOIN memory_entities me ON me.memory_id = {id_col}
-                 WHERE me.entity = $1
+                 WHERE {ordinary} AND me.entity = $1
                  GROUP BY {id_col}, m.created_at
                  ORDER BY ca DESC LIMIT $2"
             )))
@@ -5580,16 +5631,17 @@ pub async fn memory_edges_for_entity(
     include_superseded: bool,
     limit: usize,
 ) -> Result<Vec<MemoryEdge>> {
+    let ordinary = crate::reliability::scope("project");
     let entity_norm = normalize_graph_text(entity);
     if entity_norm.is_empty() {
         return Ok(Vec::new());
     }
-    let mut sql =
+    let mut sql = format!(
         "SELECT id, project, memory_id, source, relation, target, valid_from, valid_until,
                           observed_at, confidence, superseded_by, superseded_reason, created_at
                    FROM memory_edges
-                   WHERE (source_norm = $1 OR target_norm = $1)"
-            .to_string();
+                   WHERE {ordinary} AND (source_norm = $1 OR target_norm = $1)"
+    );
     if !include_superseded {
         sql.push_str(" AND superseded_by IS NULL");
     }
@@ -5622,16 +5674,17 @@ pub async fn memory_edges_for_entity_at(
     at_time: Option<&str>,
     limit: usize,
 ) -> Result<Vec<MemoryEdge>> {
+    let ordinary = crate::reliability::scope("project");
     let entity_norm = normalize_graph_text(entity);
     if entity_norm.is_empty() {
         return Ok(Vec::new());
     }
-    let mut sql =
+    let mut sql = format!(
         "SELECT id, project, memory_id, source, relation, target, valid_from, valid_until,
                           observed_at, confidence, superseded_by, superseded_reason, created_at
                    FROM memory_edges
-                   WHERE (source_norm = $1 OR target_norm = $1)"
-            .to_string();
+                   WHERE {ordinary} AND (source_norm = $1 OR target_norm = $1)"
+    );
     if !include_superseded {
         sql.push_str(" AND superseded_by IS NULL");
     }
@@ -5685,16 +5738,17 @@ pub async fn memory_graph_window(
     at_time: Option<&str>,
     limit: usize,
 ) -> Result<Vec<MemoryEdge>> {
+    let ordinary = crate::reliability::scope("project");
     let query_pattern = query
         .map(normalize_graph_text)
         .filter(|value| !value.is_empty())
         .map(|value| format!("%{value}%"));
-    let mut sql =
+    let mut sql = format!(
         "SELECT id, project, memory_id, source, relation, target, valid_from, valid_until,
                 observed_at, confidence, superseded_by, superseded_reason, created_at
          FROM memory_edges
-         WHERE 1 = 1"
-            .to_string();
+         WHERE {ordinary} AND 1 = 1"
+    );
     if !include_superseded {
         sql.push_str(" AND superseded_by IS NULL");
     }
@@ -6246,11 +6300,13 @@ pub async fn recent_memory_chunks_in_namespace(
     project: Option<&str>,
     limit: i64,
 ) -> Result<Vec<MemoryChunk>> {
+    let ordinary = crate::reliability::scope("mc.project");
     let namespace = normalize_namespace(namespace);
     let now = Utc::now().timestamp();
     let rows =
         match project {
-            Some(p) => sqlx::query(
+            Some(p) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT mc.id, mc.chunk_id, mc.project, mc.memory_id, mc.session_id, mc.ordinal,
                         mc.density, mc.kind, mc.title, mc.summary, mc.source_hash,
                         mc.source_start, mc.source_end, mc.token_estimate, mc.created_at
@@ -6258,34 +6314,35 @@ pub async fn recent_memory_chunks_in_namespace(
                  LEFT JOIN memory_meta mm ON mm.memory_id = mc.memory_id
                  WHERE mc.project = $1
                    AND COALESCE(mm.namespace, 'local') = $2
-                   AND mm.tombstoned_at IS NULL
+                   AND {ordinary} AND mm.tombstoned_at IS NULL
                    AND (mm.expires_at IS NULL OR mm.expires_at > $3)
                  ORDER BY mc.created_at DESC, mc.memory_id DESC, mc.ordinal ASC
-                 LIMIT $4",
-            )
-            .bind(p)
-            .bind(&namespace)
-            .bind(now)
-            .bind(limit)
-            .fetch_all(&db.pool)
-            .await?,
-            None => sqlx::query(
+                 LIMIT $4")))
+                .bind(p)
+                .bind(&namespace)
+                .bind(now)
+                .bind(limit)
+                .fetch_all(&db.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT mc.id, mc.chunk_id, mc.project, mc.memory_id, mc.session_id, mc.ordinal,
                         mc.density, mc.kind, mc.title, mc.summary, mc.source_hash,
                         mc.source_start, mc.source_end, mc.token_estimate, mc.created_at
                  FROM memory_chunks mc
                  LEFT JOIN memory_meta mm ON mm.memory_id = mc.memory_id
                  WHERE COALESCE(mm.namespace, 'local') = $1
-                   AND mm.tombstoned_at IS NULL
+                   AND {ordinary} AND mm.tombstoned_at IS NULL
                    AND (mm.expires_at IS NULL OR mm.expires_at > $2)
                  ORDER BY mc.created_at DESC, mc.memory_id DESC, mc.ordinal ASC
-                 LIMIT $3",
-            )
-            .bind(&namespace)
-            .bind(now)
-            .bind(limit)
-            .fetch_all(&db.pool)
-            .await?,
+                 LIMIT $3")))
+                .bind(&namespace)
+                .bind(now)
+                .bind(limit)
+                .fetch_all(&db.pool)
+                .await?
+            }
         };
     Ok(rows.into_iter().map(memory_chunk_from_row).collect())
 }
@@ -6301,6 +6358,7 @@ pub async fn search_memory_chunk_parents_in_namespace(
     terms: &[String],
     limit: usize,
 ) -> Result<Vec<i64>> {
+    let ordinary = crate::reliability::scope("mc.project");
     let namespace = normalize_namespace(namespace);
     let now = Utc::now().timestamp();
     let terms: Vec<String> = terms
@@ -6345,7 +6403,7 @@ pub async fn search_memory_chunk_parents_in_namespace(
          FROM memory_chunks mc
          LEFT JOIN memory_meta mm ON mm.memory_id = mc.memory_id
          WHERE COALESCE(mm.namespace, 'local') = ${ns_param}
-           AND mm.tombstoned_at IS NULL
+           AND {ordinary} AND mm.tombstoned_at IS NULL
            AND (mm.expires_at IS NULL OR mm.expires_at > ${now_param})
            {project_clause}
          GROUP BY mc.memory_id
@@ -7433,6 +7491,7 @@ pub async fn get_recent_memories_scoped_in_namespace(
     project: Option<&str>,
     limit: i64,
 ) -> Result<Vec<Memory>> {
+    let ordinary = crate::reliability::scope("m.project");
     let id_col = match db.backend {
         Backend::Sqlite => "m.rowid",
         Backend::Postgres => "m.id",
@@ -7445,7 +7504,7 @@ pub async fn get_recent_memories_scoped_in_namespace(
          LEFT JOIN memory_meta mm ON mm.memory_id = {id_col}
          WHERE COALESCE(mm.scope, 'project') = $1
            AND COALESCE(mm.namespace, 'local') = $2
-           AND mm.tombstoned_at IS NULL
+           AND {ordinary} AND mm.tombstoned_at IS NULL
            AND (mm.expires_at IS NULL OR mm.expires_at > $3)"
     );
     let limit_ph = if project.is_some() {
@@ -7481,6 +7540,7 @@ pub async fn get_recent_memories_scoped_in_namespace(
 /// The singleton user profile memory (scope=user, kind=profile), newest first if
 /// duplicates somehow exist. `None` when no profile has been generated yet.
 pub async fn get_profile_memory(db: &Database) -> Result<Option<Memory>> {
+    let ordinary = crate::reliability::scope("m.project");
     let id_col = match db.backend {
         Backend::Sqlite => "m.rowid",
         Backend::Postgres => "m.id",
@@ -7492,7 +7552,7 @@ pub async fn get_profile_memory(db: &Database) -> Result<Option<Memory>> {
          WHERE mm.scope = 'user'
            AND mm.kind = 'profile'
            AND COALESCE(mm.namespace, 'local') = 'local'
-           AND mm.tombstoned_at IS NULL
+           AND {ordinary} AND mm.tombstoned_at IS NULL
            AND (mm.expires_at IS NULL OR mm.expires_at > $1)
          ORDER BY m.created_at DESC LIMIT 1"
     );
@@ -7513,6 +7573,7 @@ pub async fn get_profile_memory(db: &Database) -> Result<Option<Memory>> {
 /// Count user-scoped memories that are NOT the profile itself — the signal for
 /// when to regenerate the profile.
 pub async fn count_user_memories(db: &Database) -> Result<i64> {
+    let ordinary = crate::reliability::scope("m.project");
     let id_col = match db.backend {
         Backend::Sqlite => "m.rowid",
         Backend::Postgres => "m.id",
@@ -7524,7 +7585,7 @@ pub async fn count_user_memories(db: &Database) -> Result<i64> {
          WHERE mm.scope = 'user'
            AND mm.kind <> 'profile'
            AND COALESCE(mm.namespace, 'local') = 'local'
-           AND mm.tombstoned_at IS NULL
+           AND {ordinary} AND mm.tombstoned_at IS NULL
            AND (mm.expires_at IS NULL OR mm.expires_at > $1)"
     );
     let row: sqlx::any::AnyRow = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -7543,6 +7604,7 @@ pub async fn get_memories_by_kind(
     kind: &str,
     limit: i64,
 ) -> Result<Vec<Memory>> {
+    let ordinary = crate::reliability::scope("m.project");
     let id_col = match db.backend {
         Backend::Sqlite => "m.rowid",
         Backend::Postgres => "m.id",
@@ -7553,7 +7615,7 @@ pub async fn get_memories_by_kind(
          JOIN memory_meta mm ON mm.memory_id = {id_col}
          WHERE mm.kind = $1
            AND COALESCE(mm.namespace, 'local') = 'local'
-           AND mm.tombstoned_at IS NULL
+           AND {ordinary} AND mm.tombstoned_at IS NULL
            AND (mm.expires_at IS NULL OR mm.expires_at > $2)"
     );
     let limit_ph = if project.is_some() {

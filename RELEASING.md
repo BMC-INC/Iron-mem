@@ -19,6 +19,33 @@ Each archive contains the `ironmem` binary (`ironmem.exe` on Windows), README an
 
 The release job refuses to publish if any of those four archives is missing. `SHA256SUMS` is generated from the staged files on the release runner.
 
+## Sign a candidate for review
+
+After CI passes on the merged commit, dispatch the Release workflow on
+`main` with `sign_candidate` enabled. The job signs the four default
+archives through a candidate manifest. It checks the signature before
+uploading the artifact and has read-only repository access. A manual run
+cannot publish a release. Never install a candidate as a tagged release.
+
+```sh
+gh workflow run release.yml --repo BMC-INC/Iron-mem --ref main -f sign_candidate=true
+```
+
+Confirm that the workflow ran on the commit under review. Download its
+`signed-candidate-<commit>` artifact into an empty directory. In a clean
+checkout at the reviewed commit, set `dir` to that directory and `tag` to
+the expected version including the v prefix. Use the same tools as below.
+
+```sh
+cosign verify-blob --bundle "$dir/CANDIDATE.json.sigstore.json" \
+  --certificate-identity "https://github.com/BMC-INC/Iron-mem/.github/workflows/release.yml@refs/heads/main" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$dir/CANDIDATE.json" &&
+python3 scripts/release_manifest.py check "$tag" "$dir" "$dir/CANDIDATE.json" --candidate
+```
+
+A tag push rebuilds the archives. Verify the new bytes against the tag
+identity and its own signed manifest before upgrading.
+
 ## How to cut a release
 
 1. Set `version` in `Cargo.toml` and `Cargo.lock` to the version you are shipping, and add `docs/releases/vX.Y.Z.md`. The workflow verifies that the tag matches the package version. CI on `main` should already be green (`cargo test` and `cargo clippy --all-targets -- -D warnings`).

@@ -90,7 +90,9 @@ printf '%s' '{"session_id":"claude-a","cwd":"/tmp/project-a","tool_name":"Read",
 printf '%s' '{"session_id":"claude-b","cwd":"/tmp/project-b","tool_name":"Read","tool_input":{"file":"b"},"tool_response":{"ok":true}}' \
   | "$ROOT/hooks/post-tool-use.sh"
 
-printf '%s' "$payload_a" | "$ROOT/hooks/stop.sh"
+assistant='{"session_id":"claude-a","cwd":"/tmp/project-a","hook_event_name":"Stop","last_assistant_message":"proposed trial"}'
+printf '%s' "$assistant" | "$ROOT/hooks/post-tool-use.sh"
+printf '%s' "$assistant" | IRONMEM_CAPTURE_ASSISTANT=1 "$ROOT/hooks/stop.sh"
 [[ "$(cat "$state_a")" == "iron-3" ]]
 [[ "$(cat "$state_b")" == "iron-2" ]]
 
@@ -104,7 +106,9 @@ import sys
 
 events = [json.loads(line) for line in open(sys.argv[1])]
 recorded = [entry["body"]["session_id"] for entry in events if entry["path"] == "/event"]
-assert recorded == ["iron-1", "iron-2"], recorded
+assert recorded == ["iron-1", "iron-2", "iron-1"], recorded
+turns = [e["body"] for e in events if e["body"].get("tool") == "AssistantResponse"]
+assert len(turns) == 1 and json.loads(turns[0]["input"])["message"] == "proposed trial"
 ended = [entry["body"]["session_id"] for entry in events if entry["path"] == "/session/end"]
 assert "iron-1" in ended and "iron-2" in ended, ended
 PY

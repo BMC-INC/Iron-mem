@@ -282,10 +282,42 @@ fn local_summary(
         });
     }
 
+    let mut seen = HashSet::new();
+    for o in observations.iter().rev() {
+        let items = crate::reliability::observed(o)
+            .into_iter()
+            .filter(|v| seen.insert(v.clone()))
+            .collect::<Vec<_>>();
+        if !items.is_empty() {
+            lines.push(format!("Observed [#{}] {}", o.id, items.join(", ")));
+        }
+        if seen.len() >= 10 {
+            break;
+        }
+    }
+    if let Some(o) = observations.last() {
+        lines.push(format!(
+            "Latest observation #{} at {} UTC",
+            o.id,
+            chrono::DateTime::from_timestamp(o.created_at, 0)
+                .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| o.created_at.to_string())
+        ));
+    }
     if !extraction.facts.is_empty() {
         lines.push(String::new());
         for fact in extraction.facts.iter().take(LOCAL_SUMMARY_MAX_FACTS) {
-            lines.push(format!("- {fact}"));
+            let source = observations.iter().find(|o| {
+                o.input
+                    .iter()
+                    .chain(o.output.iter())
+                    .any(|v| v.contains(fact))
+            });
+            if let Some(o) = source {
+                lines.push(format!("- [#{}] {fact}", o.id))
+            } else {
+                lines.push(format!("- {fact}"))
+            }
         }
         let remainder = extraction
             .facts
@@ -375,6 +407,9 @@ pub async fn store_session_transcript(
         .await?
         .hash;
     db::set_memory_session_blob(db, memory_id, &hash).await?;
+    if let Err(e) = crate::reliability::index(db, memory_id, &hash, &transcript).await {
+        tracing::warn!("Source index failed for memory {memory_id}: {e}");
+    }
     Ok(Some(hash))
 }
 

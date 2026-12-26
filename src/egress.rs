@@ -114,6 +114,11 @@ pub async fn gate_memories_with_query(
     config: &InfluenceConfig,
     query: Option<&str>,
 ) -> anyhow::Result<GateResult> {
+    let mut memories: Vec<_> = memories
+        .into_iter()
+        .filter(|m| crate::reliability::ordinary(&m.project))
+        .collect();
+    crate::reliability::recheck(db, namespace, &mut memories, config.enabled).await?;
     if !config.enabled {
         return Ok(GateResult {
             authorized: memories,

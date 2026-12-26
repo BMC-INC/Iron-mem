@@ -1,6 +1,6 @@
 [package]
 name = "ironmem"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 description = "Persistent session memory for AI coding assistants"
 license = "Apache-2.0"

@@ -37,8 +37,7 @@ provides guided recall and explicit, user-requested saving.
 
 ## Project status
 
-The source reports version **0.4.2**. Install from source using the instructions
-below; a version in `Cargo.toml` is not a promise of a published binary release.
+The source reports **0.5.0**. Read the [candidate notes](docs/releases/v0.5.0.md) before testing on a copy. A source version does not indicate a published release.
 See [releases](https://github.com/BMC-INC/Iron-mem/releases) and
 [release procedure](RELEASING.md) for packaged builds.
 
@@ -198,3 +197,53 @@ configuration with secrets removed, and a minimal example. See
 ## License
 
 [Apache-2.0](LICENSE). Maintained by [ExecLayer Inc.](https://www.execlayer.io/).
+
+## Company chat capture
+
+See [company chat capture](docs/releases/capture-0.5.0.md) for the client
+matrix, approved export folders and managed conversation feeds. Existing
+MCP access alone cannot confirm that a chat reached storage. The sync
+commands run separately and leave your current connections in place.
+
+## Tools and locations
+
+Use an isolated home and an existing development database. Set `CFG` to a
+private settings file with an absolute SQLite `db_path`. Unset `DATABASE_URL`.
+Keep copies and reports outside the checkout. The index contains sensitive
+search terms even though it stores no second copy of the transcript text.
+
+| Tool | Location and version | Check or run |
+| --- | --- | --- |
+| Rust, Cargo, rustfmt and Clippy | Stable toolchain on PATH, tested with Cargo 1.99.0. Dependencies in Cargo.lock and the Cargo registry under CARGO_HOME | `cargo test --locked`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` |
+| IronMem and bundled SQLite FTS5 | This repository, Cargo.lock, SQLite 3.43+ for contentless deletes | `cargo build --locked`, then use `${CARGO_TARGET_DIR:-target}/debug/ironmem` |
+| Git | PATH, 2.31+ for absolute common directory paths | `git --version`, `git rev-parse --show-toplevel --git-common-dir` |
+| Python and MCP SDK | Python 3.12+ on PATH, MCP 1.30.0 in a test environment. Python 3.14+ includes compression.zstd for independent blob checks | `python scripts/smoke_mcp_sdk.py --binary "$BIN" --expected-version 0.5.0` and the same arguments for `scripts/smoke_mcp_http_sdk.py` |
+| Hook and workflow checks | Bash, curl, Python and OpenSSL on PATH. Scripts in this repository | `bash scripts/test_claude_hooks.sh`, `python3 scripts/test_codex_hooks.py --binary "$BIN"`, `python3 scripts/test_offline_workflows.py "$BIN"`, `python3 scripts/test_tls_rejection.py "$BIN"` |
+| Gateway and TypeScript tests | Node 24 on PATH, TypeScript 5.9.3 per sdk/typescript/package-lock.json | `node --test deploy/cloudflare-gateway/test/*.test.js`, `cd sdk/typescript && npm test` |
+| PostgreSQL integration | PostgreSQL 16, disposable cluster only | `pg_ctl --version`, set `IRONMEM_TEST_POSTGRES_URL` for the isolated tests in .github/workflows/rust.yml |
+| Python coverage fixtures | Python 3.12, tree-sitter 0.25.2 and tree-sitter-rust 0.24.0 from the assurance workflow. Use a temporary module path if the local interpreter lacks these pins | `python3.12 scripts/test_statement_coverage.py` |
+| Synthetic capture and retrieval | This repository owns the fixtures in tests/fixtures/density and the scripts in scripts/. Keep outputs in a private temporary directory | `python3 scripts/test_capture_reliability.py "$BIN"`, `"$BIN" eval --out "$TMPDIR/eval"` |
+| Offline history and attribution | Python 3.12+ standard library, scripts in this repository. Use private JSON exports and a separate archive per account | `python3 scripts/test_ironmem_history.py`, `python3 scripts/ironmem_attribution.py --copy "$COPY"` |
+| Experimental context export | Python 3.14+ with compression.zstd on PATH, synthetic local SQLite fixture | `python3 scripts/test_ironmem_experience.py "$BIN"` |
+| Optional local embeddings | Cargo feature local-onnx, fastembed and ORT versions in Cargo.lock. IronMem owns the BGE small English v1.5 model cache under `$HOME/.ironmem/fastembed_cache` | `cargo build --release --locked --offline --features local-onnx` requires cached dependencies and ORT. Use an isolated, preseeded home when testing. |
+| Independent vector diagnostics | Optional Python 3.13 environment on PATH with NumPy 2.5.5, ONNX Runtime 1.23.2 and tokenizers 0.23.3. Read the pinned Xenova BGE small English v1.5 ONNX and tokenizer files from an isolated cache copy. No training data | `python3.13 -c 'import numpy, onnxruntime, tokenizers; print(numpy.__version__, onnxruntime.__version__, tokenizers.__version__)'` |
+| Managed chat sync | Python 3.12+ standard library on PATH. IronMem owns scripts/ironmem_sync.py and its local fixtures. Use private .imhistory files outside the repository | `python3 scripts/test_ironmem_sync.py` |
+| Blind relevance review | Python 3.12+ on PATH, scripts/ironmem_relevance.py and local delivered.txt reports from the Rust snapshot probe | `python3 scripts/test_ironmem_relevance.py` |
+| Local cross-encoder | Same Cargo feature and cache as BGE above. Tested with rozgo/bge-reranker-v2-m3 revision fbd57b17b4db111a9d16813bb08b4c804fac18e9 and Xenova/bge-small-en-v1.5 revision ea104dacec62c0de699686887e3f920caeb4f3e3 | `cargo test --locked --features local-onnx`. See [probe instructions](docs/releases/v0.5.0.md#offline-qualification). |
+| POSIX install rehearsal | GNU Make 3.81 or later, Bash and install on PATH. The root Makefile stages a disposable copy | `bash scripts/test-staging.sh "$BIN"` |
+| Standalone blob store | Rust and Cargo on PATH, independent lockfile in crates/ironmem-blob | `cargo test --locked --manifest-path crates/ironmem-blob/Cargo.toml` |
+| Release verification | GitHub CLI 2 on PATH, Cosign 3.1.5 from .github/actions/sign-release on the runner, Python 3.12 and scripts/release_manifest.py | `gh --version`, `cosign version`, `python3.12 scripts/test_release_manifest.py`. See [candidate and release verification](RELEASING.md). |
+| Editorial review | Sovereign Clean CLI on PATH | `sclean review --json README.md` |
+
+Set `BIN` to the development binary above. These commands need no model,
+adapter, provider credentials or training data.
+
+- `"$BIN" --config "$CFG" doctor --json` reports local timestamps in Unix seconds. Omit `--json` for text. An idle session or missing skim warrants review. Neither establishes a client failure.
+- `"$BIN" --config "$CFG" index-sources` counts eligible session transcripts. Add `--apply` to verify and index them. A rerun skips linked hashes. New compression checks for the index. Unlinked observations need a governed parent before recall. A question containing one hyphenated part number uses phrase matching. Add the word `family` for prefix matching.
+- Run `"$BIN" --config "$CFG" capture-note --event-id "$EVENT_ID"` in the intended workspace and supply approved text on stdin. This creates a closed local session. Use a unique event ID per note. Retry with the same text and event ID in the same workspace. The command returns the memory ID.
+- Set `IRONMEM_INCLUDE_BENCHMARKS=1` for a single local `search` or `search-global` invocation to include the known LoCoMo imports. This does not change access policy. The manifest in src/reliability.rs lists the verified paths.
+- For a private ranking check, put an authorized SQLite copy named `test.db` and a file named `queries` with one query per line in a new private directory. Set `IRONMEM_AUDIT_DIR` to that directory and run `cargo test --locked --bin ironmem snapshot_probe -- --ignored --nocapture`. The test writes query strings, elapsed milliseconds and candidate IDs to `ranking.txt`. This measures ranking before the delivery gate.
+
+Run `"$BIN" --config "$CFG" repair-skims` to preview missing overviews.
+For the import guide, index retirement and recovery procedure, see
+[version 0.5.0](docs/releases/v0.5.0.md).

@@ -13,6 +13,14 @@ import threading
 def check(binary, root, postgres):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(root / "cert.pem", root / "key.pem")
+    # On macOS a native TLS client may close without an alert. Only
+    # recognize that path after OpenSSL actually sent the certificate.
+    sent_certificate = threading.Event()
+    if sys.platform == "darwin" and hasattr(context, "_msg_callback"):
+        def record(_conn, direction, _version, _content, message, _data):
+            if direction == "write" and getattr(message, "name", "") == "CERTIFICATE":
+                sent_certificate.set()
+        context._msg_callback = record
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -61,6 +69,10 @@ def check(binary, root, postgres):
                 # SQLx can close without flushing a TLS alert.
                 print("PostgreSQL rejected the peer certificate and closed the handshake")
                 return
+        if (not postgres and result == ["UNEXPECTED_EOF_WHILE_READING"]
+                and sent_certificate.is_set() and b"No embedder configured" in proc.stderr):
+            print("Peer closed after receiving the untrusted certificate, before handshake completion")
+            return
         assert len(result) == 1 and result[0] in (
             "TLSV1_ALERT_UNKNOWN_CA", "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
             "SSLV3_ALERT_BAD_CERTIFICATE"), result

@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import tempfile
 import subprocess
+import sqlite3
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -39,6 +40,24 @@ async def smoke(binary, expected_version):
                 status = await client.call_tool("get_status", {})
                 assert not status.isError
                 assert json.loads(status.content[0].text)["memories"] == 0
+                async def call(name, payload):
+                    result = await client.call_tool(name, payload)
+                    assert not result.isError, name
+                    return json.loads(result.content[0].text)
+
+                # Exercise both graduation paths on independent sessions.
+                for finish in ("session_end", "compress_session"):
+                    sid = (await call("session_start", {"project": str(project)}))["session_id"]
+                    event = await call("record_event", {"session_id": sid, "project": str(project),
+                        "tool": "Bash", "input": "cargo test", "output": "fjordfixture 8 passed 1 failed"})
+                    assert event["id"] > 0
+                    mid = (await call(finish, {"session_id": sid}))["memory_id"]
+                    assert mid
+                    source = await client.call_tool("retrieve_original", {"memory_id": mid})
+                    assert not source.isError and "fjordfixture" in source.model_dump_json()
+                    with sqlite3.connect((root/"memory.db").as_uri()+"?mode=ro", uri=True) as db:
+                        assert db.execute("SELECT status,observation_count FROM extraction_receipts "
+                                          "WHERE source_memory_id=?", (mid,)).fetchone() == ("complete", 1)
                 marker = "MCP SDK release canary cobalt-harbor-791 uses local project memory."
                 saved = await client.call_tool("remember", {"project": str(project),
                     "text": marker, "scope": "project", "kind": "project_config",

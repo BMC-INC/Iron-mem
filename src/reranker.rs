@@ -94,7 +94,7 @@ pub fn init(model_name: &str) {
                 Some(ce)
             }
             Err(e) => {
-                tracing::warn!("cross-encoder load failed ({e}); LLM rerank will be used");
+                tracing::warn!("cross-encoder load failed ({e})");
                 None
             }
         };
@@ -129,7 +129,7 @@ pub fn rerank_scored(query: &str, docs: &[String]) -> Option<Vec<(usize, f32)>> 
         match ce.scored(query, docs) {
             Ok(scored) => Some(scored),
             Err(e) => {
-                tracing::warn!("cross-encoder rerank failed ({e}); falling back to LLM rerank");
+                tracing::warn!("cross-encoder rerank failed ({e})");
                 None
             }
         }

@@ -30,14 +30,30 @@ class ManifestTest(unittest.TestCase):
         (self.root / "SHA256SUMS").write_text("".join(lines))
         self.run_tool("create")
 
-    def run_tool(self, operation, success=True):
+    def run_tool(self, operation, success=True, *, candidate=False):
         import sys
-        result = subprocess.run([sys.executable, self.script, operation, "v1.0.0", ".", "RELEASE.json"],
+        result = subprocess.run([sys.executable, self.script, operation, "v1.0.0", ".", "RELEASE.json",
+                                 *(["--candidate"] if candidate else [])],
                                 cwd=self.root, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
 
     def test_clean(self):
         self.run_tool("check")
+
+    def test_candidate_requires_exact_head_and_is_never_a_release(self):
+        cargo = self.root / "Cargo.toml"
+        cargo.write_text('[package]\nversion = "1.0.0"\n')
+        self.run_tool("check", False, candidate=True)
+        self.git("tag", "-d", "v1.0.0")
+        self.run_tool("create", candidate=True)
+        self.run_tool("check", candidate=True)
+        self.git("tag", "v1.0.0")
+        self.run_tool("check", False)
+        cargo.write_text('[package]\nversion = "1.1.0"\n')
+        self.run_tool("create", False, candidate=True)
+        cargo.write_text('[package]\nversion = "1.0.0"\n')
+        self.git("commit", "--allow-empty", "-qm", "different source")
+        self.run_tool("check", False, candidate=True)
 
     def test_modified_archive(self):
         (self.root / manifest.ARCHIVES[0]).write_bytes(b"changed")

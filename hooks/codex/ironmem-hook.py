@@ -109,6 +109,14 @@ def handle(hook):
         if event == "PostToolUse":
             record(hook, mapping)
             return
+        message = hook.get("last_assistant_message")
+        if (event == "Stop" and os.getenv("IRONMEM_CAPTURE_ASSISTANT") == "1"
+                and isinstance(message, str) and message.strip()):
+            # Keep the response as quoted evidence. A raw output containing
+            # FACT markers would be treated as a new assertion.
+            record(dict(hook, tool_name="AssistantResponse",
+                        tool_input={"role": "assistant", "message": message[:1500],
+                                    "clipped": len(message) > 1500}, tool_response=""), mapping)
         # Some Codex versions omit turn_id on lifecycle events. SessionEnd is
         # terminal even if its payload carries the last turn ID.
         if segment == "active" or event == "SessionEnd":
