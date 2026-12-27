@@ -189,3 +189,105 @@ test("returns a generic error when the private origin is down", async () => {
   assert.match(body, /ORIGIN_UNAVAILABLE/);
   assert.doesNotMatch(body, /private network details/);
 });
+
+test("preserves temporary verification failure without replaying a write", async () => {
+  let requests = 0;
+  const env = fakeEnvironment(async () => {
+    requests++;
+    return new Response("verification unavailable", {
+      status: 503,
+      headers: { "retry-after": "10", "cache-control": "no-store", "set-cookie": "private" },
+    });
+  });
+  const response = await handleRequest(
+    new Request("https://ironmem.example.workers.dev/mcp", { method: "POST", body: "{}" }),
+    env,
+    authenticatedContext(),
+  );
+  assert.equal(requests, 1);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("retry-after"), "10");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.has("set-cookie"), false);
+});
+
+function rpcRequest(rpc) {
+  const body = JSON.stringify(rpc);
+  return new Request("https://ironmem.example.workers.dev/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(body)),
+      "mcp-name": "get_status",
+    },
+    body,
+  });
+}
+
+test("retries discovery once on a broken tunnel and preserves the RPC id", async () => {
+  for (const name of ["get_status", "list_projects"]) {
+    let requests = 0;
+    const rpc = { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name } };
+    const env = fakeEnvironment(async (_, init) => {
+      assert.ok(init.signal);
+      assert.deepEqual(await new Response(init.body).json(), rpc);
+      if (++requests === 1) {
+        if (name === "get_status") throw new Error("tunnel");
+        return new Response("", { status: 504 });
+      }
+      return new Response("{}");
+    });
+    const response = await handleRequest(rpcRequest(rpc), env, authenticatedContext());
+    assert.equal(requests, 2);
+    assert.equal(response.status, 200);
+  }
+});
+
+test("never replays writes or batches even with misleading discovery headers", async () => {
+  const write = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "remember" } };
+  for (const rpc of [write, [write], { ...write, params: { name: "unknown" } }]) {
+    let requests = 0;
+    const env = fakeEnvironment(async (_, init) => {
+      requests++;
+      assert.deepEqual(await new Response(init.body).json(), rpc);
+      throw new Error("ambiguous result");
+    });
+    const response = await handleRequest(rpcRequest(rpc), env, authenticatedContext());
+    assert.equal(response.status, 503);
+    assert.equal(requests, 1);
+  }
+});
+
+test("keeps identity lookup failures separate from an unsigned caller", async () => {
+  const ctx = { access: { getIdentity: async () => { throw new Error("private"); } } };
+  const response = await handleRequest(rpcRequest({}), {}, ctx);
+  assert.equal(response.status, 503);
+  assert.doesNotMatch(await response.text(), /private/);
+});
+
+test("bounds even a stalled VPC binding and stops after two attempts", async () => {
+  const signals = [];
+  const env = fakeEnvironment((_, init) => {
+    signals.push(init.signal);
+    return new Promise(() => {});
+  });
+  const rpc = { jsonrpc: "2.0", id: 3, method: "tools/list" };
+  const response = await handleRequest(rpcRequest(rpc), env, authenticatedContext());
+  assert.equal(response.status, 503);
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every(signal => signal.aborted));
+});
+
+test("does not retry an identity rejection or a key refresh cooldown", async () => {
+  for (const status of [401, 403, 503]) {
+    let requests = 0;
+    const env = fakeEnvironment(async () => {
+      requests++;
+      return new Response("", { status });
+    });
+    const rpc = { jsonrpc: "2.0", id: 4, method: "initialize" };
+    const response = await handleRequest(rpcRequest(rpc), env, authenticatedContext());
+    assert.equal(response.status, status);
+    assert.equal(requests, 1);
+  }
+});

@@ -2576,10 +2576,16 @@ pub async fn list_projects(db: &Database, limit: i64) -> Result<Vec<ProjectSumma
     let now = Utc::now().timestamp();
     let query_str = match db.backend {
         Backend::Sqlite => {
-            "SELECT memories.project,
+            // Read only metadata from the bundled FTS5 content table. The
+            // virtual cursor otherwise decodes large summaries during grouping.
+            // Column order follows CREATE VIRTUAL TABLE memories above.
+            "WITH catalog(rowid, project, session_id, created_at) AS (
+                SELECT id, c0, c1, c4 FROM memories_content
+             )
+             SELECT memories.project,
                     COUNT(*) AS memory_count,
                     MAX(COALESCE(s.ended_at, s.started_at, memories.created_at)) AS last_activity
-             FROM memories
+             FROM catalog memories
              LEFT JOIN sessions s ON s.id = memories.session_id
              LEFT JOIN memory_meta mm ON mm.memory_id = memories.rowid
              WHERE COALESCE(mm.namespace, 'local') = 'local'
@@ -3864,7 +3870,8 @@ pub async fn record_influence_decisions(
 
 pub async fn influence_event_status(db: &Database) -> Result<serde_json::Value> {
     let rows = sqlx::query(
-        "SELECT decision, reason_codes FROM memory_influence_events ORDER BY created_at DESC",
+        "SELECT decision, reason_codes, COUNT(*) AS occurrences
+         FROM memory_influence_events GROUP BY decision, reason_codes",
     )
     .fetch_all(&db.pool)
     .await?;
@@ -3872,10 +3879,11 @@ pub async fn influence_event_status(db: &Database) -> Result<serde_json::Value> 
     let mut denials = std::collections::BTreeMap::<String, i64>::new();
     for row in rows {
         let decision: String = row.get("decision");
-        *decisions.entry(decision).or_default() += 1;
+        let count: i64 = row.get("occurrences");
+        *decisions.entry(decision).or_default() += count;
         let reasons: String = row.get("reason_codes");
         for reason in serde_json::from_str::<Vec<String>>(&reasons).unwrap_or_default() {
-            *denials.entry(reason).or_default() += 1;
+            *denials.entry(reason).or_default() += count;
         }
     }
     Ok(serde_json::json!({
@@ -8106,47 +8114,33 @@ impl DbStats {
 }
 
 pub async fn get_stats(db: &Database) -> Result<DbStats> {
-    let r: sqlx::any::AnyRow = sqlx::query("SELECT COUNT(*) as cnt FROM sessions")
-        .fetch_one(&db.pool)
-        .await?;
-    let sessions: i64 = r.get("cnt");
-
-    let r: sqlx::any::AnyRow = sqlx::query("SELECT COUNT(*) as cnt FROM memories")
-        .fetch_one(&db.pool)
-        .await?;
-    let memories: i64 = r.get("cnt");
-
-    let r: sqlx::any::AnyRow = sqlx::query("SELECT COUNT(*) as cnt FROM observations")
-        .fetch_one(&db.pool)
-        .await?;
-    let observations: i64 = r.get("cnt");
-
-    let r: sqlx::any::AnyRow = sqlx::query("SELECT COUNT(*) as cnt FROM memory_edges")
-        .fetch_one(&db.pool)
-        .await?;
-    let memory_edges: i64 = r.get("cnt");
-
-    let r: sqlx::any::AnyRow = sqlx::query("SELECT COUNT(*) as cnt FROM memory_chunks")
-        .fetch_one(&db.pool)
-        .await?;
-    let memory_chunks: i64 = r.get("cnt");
-
-    let r: sqlx::any::AnyRow = sqlx::query(
-        "SELECT COUNT(*) AS cnt,
+    // One snapshot and one pool checkout. FTS5 maintains one compact
+    // docsize row per document, independent of the size of the transcript.
+    let documents = match db.backend {
+        Backend::Sqlite => "memories_docsize",
+        Backend::Postgres => "memories",
+    };
+    let r: sqlx::any::AnyRow = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT (SELECT COUNT(*) FROM sessions) AS sessions,
+                (SELECT COUNT(*) FROM {documents}) AS memories,
+                (SELECT COUNT(*) FROM observations) AS observations,
+                (SELECT COUNT(*) FROM memory_edges) AS edges,
+                (SELECT COUNT(*) FROM memory_chunks) AS chunks,
+                COUNT(*) AS cnt,
                 CAST(COALESCE(SUM(orig_len), 0) AS BIGINT) AS orig,
                 CAST(COALESCE(SUM(comp_len), 0) + (SELECT COALESCE(SUM(length(data)),0) FROM ccr_chunks) AS BIGINT) AS comp,
                 CAST(COALESCE(SUM(orig_len * refcount), 0) AS BIGINT) AS logical
-         FROM blobs",
-    )
+         FROM blobs"
+    )))
     .fetch_one(&db.pool)
     .await?;
 
     Ok(DbStats {
-        total_sessions: sessions,
-        total_memories: memories,
-        total_observations: observations,
-        total_memory_edges: memory_edges,
-        total_memory_chunks: memory_chunks,
+        total_sessions: r.get("sessions"),
+        total_memories: r.get("memories"),
+        total_observations: r.get("observations"),
+        total_memory_edges: r.get("edges"),
+        total_memory_chunks: r.get("chunks"),
         ccr_blobs: r.get("cnt"),
         ccr_orig_bytes: r.get("orig"),
         ccr_comp_bytes: r.get("comp"),

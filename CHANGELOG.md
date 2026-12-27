@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### [0.5.1 candidate](docs/releases/v0.5.1.md)
+
+- Return HTTP 503 when Cloudflare signing keys are unavailable. Keep the existing login and reject invalid assertions.
+- Limit retries to discovery requests at the gateway. A lost response to a write still requires a readback before another save.
+- Count pending recovery work in SQL and group audit events before computing status. SQLite reads project metadata without loading each summary.
+- Use ThinLTO and 16 code generation units for release builds. CI keeps the same Rust test suites and adds gateway checks.
+
 ### [0.5.0 candidate](docs/releases/v0.5.0.md)
 
 - Keep known benchmark imports out of ordinary recall. Search verified transcripts through an optional SQLite index.

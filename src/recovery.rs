@@ -84,9 +84,16 @@ pub async fn status(db: &Database) -> Result<ExtractionStatus> {
         .iter()
         .take_while(|r| r.get::<i64, _>("fact_count") + r.get::<i64, _>("procedure_count") == 0)
         .count() as i64;
-    let archived_candidates_remaining = archived_candidates(db, 0, i64::MAX, 1, 0, None)
-        .await?
-        .len() as i64;
+    let (_, filter) = archive_filter(db);
+    let archived_candidates_remaining =
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {filter}")))
+            .bind(0_i64)
+            .bind(None::<&str>)
+            .bind(0_i64)
+            .bind(1_i64)
+            .bind(EXTRACTOR_VERSION)
+            .fetch_one(&db.pool)
+            .await?;
     let uncompressed_sessions_remaining = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM sessions s WHERE s.compressed = 0 AND EXISTS
          (SELECT 1 FROM observations o WHERE o.session_id = s.id)",
@@ -303,6 +310,29 @@ pub async fn backfill(
     Ok(report)
 }
 
+// The health endpoint needs only the count, never the full recovery backlog.
+fn archive_filter(db: &Database) -> (&'static str, String) {
+    let id = if db.backend == Backend::Sqlite {
+        "m.rowid"
+    } else {
+        "m.id"
+    };
+    let filter = format!(
+        "FROM memories m JOIN memory_meta mm ON mm.memory_id = {id}
+         WHERE {id} > $1 AND mm.kind = 'session' AND mm.session_blob IS NOT NULL
+           AND (CAST($2 AS TEXT) IS NULL OR m.project = $2)
+           AND LOWER(m.project) NOT LIKE '%locomo%'
+           AND LOWER(m.project) NOT LIKE '%longmemeval%'
+           AND LOWER(m.project) NOT LIKE '%benchmark%'
+           AND m.created_at >= $3
+           AND (SELECT COUNT(*) FROM observations o WHERE o.session_id = m.session_id) >= $4
+           AND NOT EXISTS (SELECT 1 FROM extraction_receipts er
+               WHERE er.source_memory_id = {id} AND er.transcript_hash = mm.session_blob
+                 AND er.extractor_version = $5 AND er.status = 'complete')"
+    );
+    (id, filter)
+}
+
 async fn archived_candidates(
     db: &Database,
     after: i64,
@@ -311,25 +341,11 @@ async fn archived_candidates(
     since_timestamp: i64,
     project: Option<&str>,
 ) -> Result<Vec<Candidate>> {
-    let id = if db.backend == Backend::Sqlite {
-        "m.rowid"
-    } else {
-        "m.id"
-    };
+    let (id, filter) = archive_filter(db);
     let sql = format!(
         "SELECT {id} memory_id, m.project, m.session_id, mm.session_blob transcript_hash,
                 (SELECT COUNT(*) FROM observations o WHERE o.session_id = m.session_id) observation_count
-         FROM memories m JOIN memory_meta mm ON mm.memory_id = {id}
-         WHERE {id} > $1 AND mm.kind = 'session' AND mm.session_blob IS NOT NULL
-           AND ($2 IS NULL OR m.project = $2)
-           AND LOWER(m.project) NOT LIKE '%locomo%'
-           AND LOWER(m.project) NOT LIKE '%longmemeval%'
-           AND LOWER(m.project) NOT LIKE '%benchmark%'
-           AND m.created_at >= $3
-           AND (SELECT COUNT(*) FROM observations o WHERE o.session_id = m.session_id) >= $4
-           AND NOT EXISTS (SELECT 1 FROM extraction_receipts er
-               WHERE er.source_memory_id = {id} AND er.transcript_hash = mm.session_blob
-                 AND er.extractor_version = $5 AND er.status = 'complete')
+         {filter}
          ORDER BY {id} ASC LIMIT $6"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))

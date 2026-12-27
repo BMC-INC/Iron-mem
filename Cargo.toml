@@ -1,6 +1,6 @@
 [package]
 name = "ironmem"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Persistent session memory for AI coding assistants"
 license = "Apache-2.0"
@@ -86,7 +86,7 @@ tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 panic = "abort"
