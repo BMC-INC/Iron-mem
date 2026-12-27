@@ -157,12 +157,27 @@ fn http_router(
             let gateway_auth = Arc::clone(&gateway_auth);
             async move {
                 let assertion = single_header(request.headers(), ACCESS_ASSERTION_HEADER);
-                let Some(principal) = gateway_auth.authenticate(assertion).await else {
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        "Missing or invalid Cloudflare Access assertion",
-                    )
-                        .into_response();
+                use crate::mcp_access::AuthError;
+                let principal = match gateway_auth.authenticate(assertion).await {
+                    Ok(principal) => principal,
+                    Err(AuthError::Unavailable) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [
+                                (header::RETRY_AFTER, "10"),
+                                (header::CACHE_CONTROL, "no-store"),
+                            ],
+                            "Temporarily unable to verify Cloudflare Access",
+                        )
+                            .into_response()
+                    }
+                    Err(AuthError::Invalid) => {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            "Missing or invalid Cloudflare Access assertion",
+                        )
+                            .into_response();
+                    }
                 };
                 request.headers_mut().remove(ACCESS_ASSERTION_HEADER);
                 request.headers_mut().remove(header::AUTHORIZATION);
@@ -2445,6 +2460,34 @@ mod tests {
         drop(app);
         drop(public);
         close_and_remove_test_db(server, &path).await;
+    }
+
+    #[tokio::test]
+    async fn gateway_key_outage_is_retryable_without_an_oauth_challenge() {
+        use crate::mcp_access::test_support::{token, unavailable};
+        let (server, path) = test_server().await;
+        let (verifier, signer) = unavailable();
+        let app = http_router(
+            server,
+            http_server_config(None, None).unwrap(),
+            Some(verifier),
+        );
+        let assertion = token(&signer, "owner", "owner@example.com", serde_json::json!({}));
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(ACCESS_ASSERTION_HEADER, assertion)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "10");
+        assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

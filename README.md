@@ -37,7 +37,7 @@ provides guided recall and explicit, user-requested saving.
 
 ## Project status
 
-The source reports **0.5.0**. Read the [candidate notes](docs/releases/v0.5.0.md) before testing on a copy. A source version does not indicate a published release.
+The source reports **0.5.1**. Read the [candidate notes](docs/releases/v0.5.1.md) before testing on a copy. A source version does not indicate a published release.
 See [releases](https://github.com/BMC-INC/Iron-mem/releases) and
 [release procedure](RELEASING.md) for packaged builds.
 
@@ -217,7 +217,7 @@ search terms even though it stores no second copy of the transcript text.
 | Rust, Cargo, rustfmt and Clippy | Stable toolchain on PATH, tested with Cargo 1.99.0. Dependencies in Cargo.lock and the Cargo registry under CARGO_HOME | `cargo test --locked`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` |
 | IronMem and bundled SQLite FTS5 | This repository, Cargo.lock, SQLite 3.43+ for contentless deletes | `cargo build --locked`, then use `${CARGO_TARGET_DIR:-target}/debug/ironmem` |
 | Git | PATH, 2.31+ for absolute common directory paths | `git --version`, `git rev-parse --show-toplevel --git-common-dir` |
-| Python and MCP SDK | Python 3.12+ on PATH, MCP 1.30.0 in a test environment. Python 3.14+ includes compression.zstd for independent blob checks | `python scripts/smoke_mcp_sdk.py --binary "$BIN" --expected-version 0.5.0` and the same arguments for `scripts/smoke_mcp_http_sdk.py` |
+| Python and MCP SDK | Python 3.12+ on PATH, MCP 1.30.0 in a test environment. Python 3.14+ includes compression.zstd for independent blob checks | `python scripts/smoke_mcp_sdk.py --binary "$BIN" --expected-version 0.5.1` and the same arguments for `scripts/smoke_mcp_http_sdk.py` |
 | Hook and workflow checks | Bash, curl, Python and OpenSSL on PATH. Scripts in this repository | `bash scripts/test_claude_hooks.sh`, `python3 scripts/test_codex_hooks.py --binary "$BIN"`, `python3 scripts/test_offline_workflows.py "$BIN"`, `python3 scripts/test_tls_rejection.py "$BIN"` |
 | Gateway and TypeScript tests | Node 24 on PATH, TypeScript 5.9.3 per sdk/typescript/package-lock.json | `node --test deploy/cloudflare-gateway/test/*.test.js`, `cd sdk/typescript && npm test` |
 | PostgreSQL integration | PostgreSQL 16, disposable cluster only | `pg_ctl --version`, set `IRONMEM_TEST_POSTGRES_URL` for the isolated tests in .github/workflows/rust.yml |
@@ -225,13 +225,15 @@ search terms even though it stores no second copy of the transcript text.
 | Synthetic capture and retrieval | This repository owns the fixtures in tests/fixtures/density and the scripts in scripts/. Keep outputs in a private temporary directory | `python3 scripts/test_capture_reliability.py "$BIN"`, `"$BIN" eval --out "$TMPDIR/eval"` |
 | Offline history and attribution | Python 3.12+ standard library, scripts in this repository. Use private JSON exports and a separate archive per account | `python3 scripts/test_ironmem_history.py`, `python3 scripts/ironmem_attribution.py --copy "$COPY"` |
 | Experimental context export | Python 3.14+ with compression.zstd on PATH, synthetic local SQLite fixture | `python3 scripts/test_ironmem_experience.py "$BIN"` |
-| Optional local embeddings | Cargo feature local-onnx, fastembed and ORT versions in Cargo.lock. IronMem owns the BGE small English v1.5 model cache under `$HOME/.ironmem/fastembed_cache` | `cargo build --release --locked --offline --features local-onnx` requires cached dependencies and ORT. Use an isolated, preseeded home when testing. |
+| Optional local embeddings | Cargo feature local-onnx, fastembed and ORT versions in Cargo.lock. IronMem owns the BGE small English v1.5 model cache under `$HOME/.ironmem/fastembed_cache` | `cargo build --release --locked --offline --features local-onnx --timings` requires cached dependencies and ORT. Use an isolated, preseeded home when testing. |
 | Independent vector diagnostics | Optional Python 3.13 environment on PATH with NumPy 2.5.5, ONNX Runtime 1.23.2 and tokenizers 0.23.3. Read the pinned Xenova BGE small English v1.5 ONNX and tokenizer files from an isolated cache copy. No training data | `python3.13 -c 'import numpy, onnxruntime, tokenizers; print(numpy.__version__, onnxruntime.__version__, tokenizers.__version__)'` |
 | Managed chat sync | Python 3.12+ standard library on PATH. IronMem owns scripts/ironmem_sync.py and its local fixtures. Use private .imhistory files outside the repository | `python3 scripts/test_ironmem_sync.py` |
 | Blind relevance review | Python 3.12+ on PATH, scripts/ironmem_relevance.py and local delivered.txt reports from the Rust snapshot probe | `python3 scripts/test_ironmem_relevance.py` |
 | Local cross-encoder | Same Cargo feature and cache as BGE above. Tested with rozgo/bge-reranker-v2-m3 revision fbd57b17b4db111a9d16813bb08b4c804fac18e9 and Xenova/bge-small-en-v1.5 revision ea104dacec62c0de699686887e3f920caeb4f3e3 | `cargo test --locked --features local-onnx`. See [probe instructions](docs/releases/v0.5.0.md#offline-qualification). |
 | POSIX install rehearsal | GNU Make 3.81 or later, Bash and install on PATH. The root Makefile stages a disposable copy | `bash scripts/test-staging.sh "$BIN"` |
 | Standalone blob store | Rust and Cargo on PATH, independent lockfile in crates/ironmem-blob | `cargo test --locked --manifest-path crates/ironmem-blob/Cargo.toml` |
+| Branch and statement coverage | cargo-llvm-cov 0.8.5 on PATH and llvm-tools-preview for stable and nightly-2026-04-23. See .github/workflows/assurance.yml | `cargo llvm-cov --version`, `bash scripts/measure-coverage.sh` with a disposable PostgreSQL database |
+| AddressSanitizer | nightly-2026-04-23 and Clang on PATH. For macOS with an incompatible Apple runtime, use upstream Clang 21.1 from ziglang 0.16.0 in a temporary environment | `zig clang --version`. Set ZIG_ROOT to the directory containing zig and lib/include. Set CC to a local wrapper that runs `exec "$ZIG_ROOT/zig" clang -resource-dir "$ZIG_ROOT/lib" -isysroot "$(xcrun --sdk macosx --show-sdk-path)" "$@"`, then run `bash scripts/asan.sh` |
 | Release verification | GitHub CLI 2 on PATH, Cosign 3.1.5 from .github/actions/sign-release on the runner, Python 3.12 and scripts/release_manifest.py | `gh --version`, `cosign version`, `python3.12 scripts/test_release_manifest.py`. See [candidate and release verification](RELEASING.md). |
 | Editorial review | Sovereign Clean CLI on PATH | `sclean review --json README.md` |
 

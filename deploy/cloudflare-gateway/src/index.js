@@ -20,6 +20,7 @@ const RESPONSE_HEADERS = [
   "expires",
   "mcp-session-id",
   "pragma",
+  "retry-after",
 ];
 
 function selectHeaders(source, names) {
@@ -45,6 +46,59 @@ function jsonError(status, code, message) {
   );
 }
 
+// Retry only small, stateless discovery requests. MCP headers are caller
+// controlled, so inspect the actual JSON-RPC action before replaying bytes.
+async function discoveryBody(request) {
+  const length = Number(request.headers.get("content-length"));
+  if (request.method !== "POST" || !(length > 0 && length <= 16384) ||
+      !/^application\/json(?:;|$)/i.test(request.headers.get("content-type") || "")) {
+    return null;
+  }
+  try {
+    const bytes = await request.clone().arrayBuffer();
+    if (bytes.byteLength !== length) return null;
+    const rpc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (rpc?.jsonrpc !== "2.0" || Array.isArray(rpc)) return null;
+    if (rpc.method === "initialize" || rpc.method === "tools/list" ||
+        (rpc.method === "tools/call" && ["get_status", "list_projects"].includes(rpc.params?.name))) {
+      return bytes;
+    }
+  } catch {
+    // Let the MCP server report invalid input.
+  }
+  return null;
+}
+
+async function forward(origin, init, replay) {
+  if (!replay) return origin.fetch(ORIGIN_URL, init);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    let timer;
+    try {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("Discovery timeout"));
+        }, 8000);
+      });
+      const response = await Promise.race([
+        origin.fetch(ORIGIN_URL, {
+          ...init,
+          body: replay.slice(0),
+          signal: controller.signal,
+        }),
+        deadline,
+      ]);
+      if (attempt || ![502, 504].includes(response.status)) return response;
+      response.body?.cancel().catch(() => {});
+    } catch (error) {
+      if (attempt) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export async function handleRequest(request, env, ctx) {
   if (!ctx.access) {
     return jsonError(
@@ -58,7 +112,7 @@ export async function handleRequest(request, env, ctx) {
   try {
     identity = await ctx.access.getIdentity();
   } catch {
-    identity = null;
+    return jsonError(503, "ACCESS_UNAVAILABLE", "Access identity lookup is unavailable.");
   }
   if (!identity?.email) {
     return jsonError(
@@ -90,12 +144,13 @@ export async function handleRequest(request, env, ctx) {
 
   let upstream;
   try {
-    upstream = await env.IRONMEM_ORIGIN.fetch(ORIGIN_URL, {
+    const replay = await discoveryBody(request);
+    upstream = await forward(env.IRONMEM_ORIGIN, {
       method: request.method,
       headers,
       body: hasBody ? request.body : undefined,
       redirect: "manual",
-    });
+    }, replay);
   } catch {
     return jsonError(
       503,
