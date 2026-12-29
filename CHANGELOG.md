@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### [0.5.2 candidate](docs/releases/v0.5.2.md)
+
+- Consolidate duplicate statements within a project without reducing source relevance. Preserve corrections, negation and changed measurements.
+- Report unresolved contradictions in recall decisions. Test advisory and strict behavior through MCP and REST.
+- Check observer lineage on the retrieved observation that matched the query.
+
 ### [0.5.1 candidate](docs/releases/v0.5.1.md)
 
 - Return HTTP 503 when Cloudflare signing keys are unavailable. Keep the existing login and reject invalid assertions.

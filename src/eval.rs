@@ -1828,25 +1828,25 @@ async fn eval_observer_cluster(db: &Database) -> Result<Vec<EvalCase>> {
         3,
     )
     .await?;
-    let hit_texts: Vec<String> = {
-        let mut texts = Vec::new();
-        for id in &hits {
-            if let Some(m) = db::get_memory_by_id_any_namespace(db, *id).await? {
-                texts.push(m.summary);
+    let mut observation_id = None;
+    for &id in &hits {
+        if let Some(memory) = db::get_memory_by_id_any_namespace(db, id).await? {
+            if memory.summary.contains("LGBTQ support group") {
+                observation_id = Some(id);
+                break;
             }
         }
-        texts
-    };
-    let detail_recalled = hit_texts.iter().any(|t| t.contains("LGBTQ support group"));
+    }
     cases.push(EvalCase::new(
         "observer_detail_survives_and_recalls",
-        detail_recalled,
-        format!("hits={hit_texts:?}"),
+        observation_id.is_some(),
+        format!("hits={hits:?}"),
     ));
 
     // Kind is a first-class member of the taxonomy (no clamp to 'session'),
     // importance scales with priority, and lineage links back to the narrative.
-    let observation_id = hits.first().copied().unwrap_or_default();
+    // Check the same observation that satisfied recall, regardless of rank.
+    let observation_id = observation_id.unwrap_or_default();
     let meta = db::get_memory_meta_full(db, observation_id).await?;
     let lineage = crate::compliance::memory_lineage(db, observation_id).await?;
     cases.push(EvalCase::new(

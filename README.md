@@ -37,7 +37,7 @@ provides guided recall and explicit, user-requested saving.
 
 ## Project status
 
-The source reports **0.5.1**. Read the [candidate notes](docs/releases/v0.5.1.md) before testing on a copy. A source version does not indicate a published release.
+The source reports **0.5.2**. Read the [candidate notes](docs/releases/v0.5.2.md) before testing on a copy. A source version does not indicate a published release.
 See [releases](https://github.com/BMC-INC/Iron-mem/releases) and
 [release procedure](RELEASING.md) for packaged builds.
 
@@ -205,6 +205,8 @@ matrix, approved export folders and managed conversation feeds. Existing
 MCP access alone cannot confirm that a chat reached storage. The sync
 commands run separately and leave your current connections in place.
 
+See [consolidation and contradiction policies](docs/releases/v0.5.2.md) for caller behavior and fixture settings.
+
 ## Tools and locations
 
 Use an isolated home and an existing development database. Set `CFG` to a
@@ -217,7 +219,7 @@ search terms even though it stores no second copy of the transcript text.
 | Rust, Cargo, rustfmt and Clippy | Stable toolchain on PATH, tested with Cargo 1.99.0. Dependencies in Cargo.lock and the Cargo registry under CARGO_HOME | `cargo test --locked`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` |
 | IronMem and bundled SQLite FTS5 | This repository, Cargo.lock, SQLite 3.43+ for contentless deletes | `cargo build --locked`, then use `${CARGO_TARGET_DIR:-target}/debug/ironmem` |
 | Git | PATH, 2.31+ for absolute common directory paths | `git --version`, `git rev-parse --show-toplevel --git-common-dir` |
-| Python and MCP SDK | Python 3.12+ on PATH, MCP 1.30.0 in a test environment. Python 3.14+ includes compression.zstd for independent blob checks | `python scripts/smoke_mcp_sdk.py --binary "$BIN" --expected-version 0.5.1` and the same arguments for `scripts/smoke_mcp_http_sdk.py` |
+| Python and MCP SDK | Python 3.12+ on PATH, MCP 1.30.0 in a test environment. Python 3.14+ includes compression.zstd for independent blob checks | `python scripts/smoke_mcp_sdk.py --binary "$BIN" --expected-version 0.5.2` and the same arguments for `scripts/smoke_mcp_http_sdk.py` |
 | Hook and workflow checks | Bash, curl, Python and OpenSSL on PATH. Scripts in this repository | `bash scripts/test_claude_hooks.sh`, `python3 scripts/test_codex_hooks.py --binary "$BIN"`, `python3 scripts/test_offline_workflows.py "$BIN"`, `python3 scripts/test_tls_rejection.py "$BIN"` |
 | Gateway and TypeScript tests | Node 24 on PATH, TypeScript 5.9.3 per sdk/typescript/package-lock.json | `node --test deploy/cloudflare-gateway/test/*.test.js`, `cd sdk/typescript && npm test` |
 | PostgreSQL integration | PostgreSQL 16, disposable cluster only | `pg_ctl --version`, set `IRONMEM_TEST_POSTGRES_URL` for the isolated tests in .github/workflows/rust.yml |

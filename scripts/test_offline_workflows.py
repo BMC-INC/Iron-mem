@@ -60,14 +60,20 @@ def exercise(binary, root):
     run("config", extra={"IRONMEM_INFLUENCE_MODE": "unknown"}, fails=True)
     run("config", extra={"IRONMEM_INFLUENCE_ENABLED": "maybe"}, fails=True)
     for color in ("amber", "violet", "indigo"):
-        run("remember", f"Copper project stores calibration logs in a {color} container")
+        run("remember", f"Copper project stores calibration logs in the {color} container")
     assert "amber" in run("search-global", "calibration")
     assert "project" in run("projects")
     run("inject")
     assert "calibration" in (project / "IRONMEM.md").read_text()
-    run("reflect", "--dry-run")
-    run("reflect", "--apply")
-    assert "calibration" in run("reflect", "--list")
+    # Three different colors are alternatives. Only the repeated statement qualifies.
+    assert "proposals=0" in run("reflect", "--dry-run")
+    run("remember", "Copper project stores calibration logs in the amber container")
+    assert "proposals=1" in run("reflect", "--dry-run")
+    assert "applied=1" in run("reflect", "--apply")
+    proposal = run("reflect", "--list")
+    assert "2 source(s)" in proposal and "amber" in proposal and "calibration" in proposal
+    assert "violet" not in proposal and "indigo" not in proposal
+    assert "applied=0" in run("reflect", "--apply")
     # Age the fixture to cross the scheduler's inactivity boundary.
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE memories SET created_at=1")

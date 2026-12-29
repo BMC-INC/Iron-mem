@@ -3114,10 +3114,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    #[tokio::test]
-    async fn manage_contradiction_uses_one_versioned_handler_for_create_get_and_prefer() {
-        let (server, path) = test_server().await;
-        let project = "/tmp/mcp-contradiction";
+    async fn conflicting_notes(server: &IronMemServer, project: &str) -> (String, i64) {
         let session = db::create_session(&server.db, project).await.unwrap();
         let first = db::insert_memory(&server.db, project, &session, "oauth", None)
             .await
@@ -3148,8 +3145,108 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(created["members"].as_array().unwrap().len(), 2);
-        let id = created["id"].as_str().unwrap();
+        (created["id"].as_str().unwrap().to_owned(), second)
+    }
 
+    #[tokio::test]
+    async fn contradiction_matrix_through_mcp_and_rest() {
+        let (server, path) = test_server().await;
+        let project = "/tmp/mcp-matrix";
+        let (id, _) = conflicting_notes(&server, project).await;
+        use crate::config::{ContradictionHighRiskMode as Mode, InfluenceMode};
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let purpose = serde_json::json!({"project":project,"namespace":"local","request_id":"matrix","task_type":"deploy","action_risk":"high"});
+        let args = serde_json::json!({"project":project,"purpose":purpose});
+        let args = args.as_object().unwrap();
+        let rest = |s: &IronMemServer| {
+            let app = crate::server::router(crate::server::AppState {
+                db: (*s.db).clone(),
+                config: (*s.config).clone(),
+                embedder: None,
+                store: s.store.clone(),
+            });
+            app.oneshot(
+                Request::post("/context/evaluate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(args).unwrap()))
+                    .unwrap(),
+            )
+        };
+        let disabled: serde_json::Value = serde_json::from_str(&result_text(
+            &server.handle_list_memories(args).await.unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(disabled["memories"].as_array().unwrap().len(), 2);
+        assert_eq!(disabled["influence_decisions"], serde_json::json!([]));
+        for mode in [InfluenceMode::Advisory, InfluenceMode::Strict] {
+            for (policy, expected) in [
+                (Mode::Annotate, "allow"),
+                (Mode::RequireConfirmation, "require_human_confirmation"),
+                (Mode::RequireSource, "deny"),
+                (Mode::Deny, "deny"),
+            ] {
+                let mut s = server.clone();
+                let config = &mut Arc::make_mut(&mut s.config).influence;
+                config.enabled = true;
+                config.mode = mode;
+                config.contradiction_high_risk_mode = policy;
+                let mcp: serde_json::Value = serde_json::from_str(&result_text(
+                    &s.handle_list_memories(args).await.unwrap(),
+                ))
+                .unwrap();
+                let response = rest(&s).await.unwrap();
+                assert_eq!(response.status(), 200);
+                let http: serde_json::Value = serde_json::from_slice(
+                    &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                )
+                .unwrap();
+                for result in [&mcp, &http] {
+                    assert_eq!(
+                        result["memories"].as_array().unwrap().len(),
+                        if expected == "allow" { 2 } else { 0 },
+                        "{result}"
+                    );
+                    let decisions = result["influence_decisions"].as_array().unwrap();
+                    assert_eq!(decisions.len(), 2);
+                    for decision in decisions {
+                        assert_eq!(decision["decision"], expected, "{result}");
+                        assert_eq!(decision["contradiction_set_ids"][0], id);
+                        assert!(decision["reason_codes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|v| v == "unresolved_contradiction"));
+                    }
+                }
+                if policy == Mode::RequireSource {
+                    assert!(http["influence_decisions"][0]["reason_codes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v == "source_unavailable"));
+                }
+            }
+        }
+        let mut broken = server.clone();
+        Arc::make_mut(&mut broken.config).influence.enabled = true;
+        crate::sqlx::query("DROP TABLE memory_influence_policy")
+            .execute(&broken.db.pool)
+            .await
+            .unwrap();
+        assert!(broken.handle_list_memories(args).await.is_err());
+        assert_eq!(rest(&broken).await.unwrap().status(), 403);
+        server.db.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manage_contradiction_uses_one_versioned_handler_for_create_get_and_prefer() {
+        let (server, path) = test_server().await;
+        let (id, second) = conflicting_notes(&server, "/tmp/mcp-contradiction").await;
         let mut prefer_args = JsonObject::new();
         prefer_args.insert("operation".into(), serde_json::json!("prefer"));
         prefer_args.insert("id".into(), serde_json::json!(id));

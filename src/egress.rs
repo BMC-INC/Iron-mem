@@ -331,13 +331,15 @@ pub fn evaluate(
         decision = InfluenceDecisionKind::Deny;
     }
 
+    if !candidate.unresolved_contradiction_set_ids.is_empty() {
+        reasons.push("unresolved_contradiction".to_string());
+    }
     let has_high_risk_contradiction = !candidate.unresolved_contradiction_set_ids.is_empty()
         && purpose.action_risk >= crate::influence::ActionRisk::High;
     if decision != InfluenceDecisionKind::Deny
         && has_high_risk_contradiction
         && config.contradiction_high_risk_mode == crate::config::ContradictionHighRiskMode::Deny
     {
-        reasons.push("unresolved_contradiction".to_string());
         decision = InfluenceDecisionKind::Deny;
     }
 

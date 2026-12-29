@@ -76,7 +76,7 @@ pub async fn watch(
 
 /// One consolidation + synthesis pass for an idle project, then a ledger entry
 /// recording the trigger reason (the audit record).
-async fn run_pass(
+pub(crate) async fn run_pass(
     db: &Database,
     config: &Config,
     embedder: Option<&dyn Embedder>,
