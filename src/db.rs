@@ -7061,6 +7061,16 @@ fn proposal_ids_from_json(raw: &str) -> Vec<i64> {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
+pub async fn already_consolidated(
+    db: &Database,
+    project: &str,
+    kind: &str,
+    ids: &[i64],
+) -> Result<bool> {
+    Ok(sqlx::query("SELECT id FROM reflection_proposals WHERE project=$1 AND kind=$2 AND status='applied' AND source_memory_ids=$3 LIMIT 1")
+        .bind(project).bind(kind).bind(proposal_ids_to_json(ids)).fetch_optional(&db.pool).await?.is_some())
+}
+
 pub async fn insert_reflection_proposal(
     db: &Database,
     project: &str,
@@ -7612,6 +7622,25 @@ pub async fn get_memories_by_kind(
     kind: &str,
     limit: i64,
 ) -> Result<Vec<Memory>> {
+    select_kind(db, project, kind, limit, false).await
+}
+
+pub async fn reflection_inputs(
+    db: &Database,
+    project: Option<&str>,
+    kind: &str,
+    limit: i64,
+) -> Result<Vec<Memory>> {
+    select_kind(db, project, kind, limit, true).await
+}
+
+async fn select_kind(
+    db: &Database,
+    project: Option<&str>,
+    kind: &str,
+    limit: i64,
+    reflection: bool,
+) -> Result<Vec<Memory>> {
     let ordinary = crate::reliability::scope("m.project");
     let id_col = match db.backend {
         Backend::Sqlite => "m.rowid",
@@ -7626,6 +7655,15 @@ pub async fn get_memories_by_kind(
            AND {ordinary} AND mm.tombstoned_at IS NULL
            AND (mm.expires_at IS NULL OR mm.expires_at > $2)"
     );
+    if reflection {
+        // A derived note must not bypass a source's restrictions or expiry.
+        sql.push_str(" AND mm.expires_at IS NULL
+            AND (mm.consent_state IS NULL OR mm.consent_state='granted')
+            AND mm.classification IN ('public','internal')
+            AND COALESCE(m.tags,'') <> 'reflection consolidated'
+            AND NOT EXISTS (SELECT 1 FROM memory_influence_policy p WHERE p.memory_id=mm.memory_id)
+            AND NOT EXISTS (SELECT 1 FROM contradiction_members cm WHERE cm.memory_id=mm.memory_id)");
+    }
     let limit_ph = if project.is_some() {
         sql.push_str(" AND m.project = $3");
         "$4"

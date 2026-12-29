@@ -1,9 +1,7 @@
 //! Background reflection and consolidation.
 //!
-//! This is designed as a safe "sleep cycle": dry-run proposals are generated
-//! first, and apply mode stores a new dense memory plus negative feedback on the
-//! fragments it replaced. Existing memories are not deleted, so provenance stays
-//! recoverable through normal search and CCR expansion.
+//! Consolidation is additive. Only duplicate statements in the same project
+//! and kind qualify. Word overlap is useful for synthesis, not equivalence.
 
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -49,84 +47,21 @@ fn normalize(text: &str) -> Vec<String> {
     terms
 }
 
-fn jaccard(a: &[String], b: &[String]) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let aa: HashSet<&String> = a.iter().collect();
-    let bb: HashSet<&String> = b.iter().collect();
-    let inter = aa.intersection(&bb).count() as f64;
-    let union = aa.union(&bb).count() as f64;
-    inter / union
-}
-
-fn proposal_summary(kind: &str, group: &[Memory]) -> String {
-    let mut lines = vec![format!(
-        "Consolidated {kind} memory from {} overlapping fragments:",
-        group.len()
-    )];
-    let mut seen = HashSet::new();
-    for m in group {
-        let s = m.summary.trim();
-        if seen.insert(s.to_ascii_lowercase()) {
-            lines.push(format!("- {s}"));
-        }
-    }
-    lines.join("\n")
-}
-
 fn find_groups(memories: &[Memory]) -> Vec<Vec<Memory>> {
-    let memories: Vec<&Memory> = memories
-        .iter()
-        .filter(|memory| !crate::activity::is_source_summary(&memory.summary))
-        .collect();
-    let mut by_signature: BTreeMap<String, Vec<Memory>> = BTreeMap::new();
-    let normalized: HashMap<i64, Vec<String>> = memories
-        .iter()
-        .map(|m| (m.id, normalize(&m.summary)))
-        .collect();
-
-    for &m in &memories {
-        let terms = normalized.get(&m.id).cloned().unwrap_or_default();
-        let signature = terms.iter().take(8).cloned().collect::<Vec<_>>().join(" ");
-        if !signature.is_empty() {
-            by_signature.entry(signature).or_default().push(m.clone());
-        }
-    }
-
-    let mut groups: Vec<Vec<Memory>> = by_signature.into_values().filter(|g| g.len() > 1).collect();
-
-    let mut used = HashSet::new();
-    for i in 0..memories.len() {
-        if used.contains(&memories[i].id) {
+    // A short token, letter case, sign or word position can reverse a claim.
+    // Keep the whole statement in the key instead of a lossy signature or score.
+    let mut groups = BTreeMap::new();
+    for memory in memories {
+        let text = memory.summary.trim();
+        if text.is_empty() || crate::activity::is_source_summary(text) {
             continue;
         }
-        let mut group = vec![memories[i].clone()];
-        for j in (i + 1)..memories.len() {
-            if used.contains(&memories[j].id) {
-                continue;
-            }
-            let a = normalized
-                .get(&memories[i].id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let b = normalized
-                .get(&memories[j].id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if jaccard(a, b) >= 0.50 {
-                group.push(memories[j].clone());
-            }
-        }
-        if group.len() > 1 {
-            for m in &group {
-                used.insert(m.id);
-            }
-            groups.push(group);
-        }
+        groups
+            .entry((&memory.project, text))
+            .or_insert_with(Vec::new)
+            .push(memory.clone());
     }
-
-    groups
+    groups.into_values().filter(|g| g.len() > 1).collect()
 }
 
 pub async fn run(
@@ -142,31 +77,30 @@ pub async fn run(
         dry_run,
         ..Default::default()
     };
-    let mut proposed_keys = HashSet::new();
 
     for kind in REFLECT_KINDS {
-        let memories = db::get_memories_by_kind(db, project, kind, limit).await?;
+        let memories = db::reflection_inputs(db, project, kind, limit).await?;
         report.scanned += memories.len();
         for group in find_groups(&memories) {
-            let ids: Vec<i64> = group.iter().map(|m| m.id).collect();
-            let key = format!("{kind}:{ids:?}");
-            if !proposed_keys.insert(key) {
+            let mut ids: Vec<i64> = group.iter().map(|m| m.id).collect();
+            ids.sort_unstable();
+            let project_for_write = &group[0].project;
+            if db::already_consolidated(db, project_for_write, kind, &ids).await? {
                 continue;
             }
-            let summary = proposal_summary(kind, &group);
+            let summary = format!(
+                "Consolidated {kind} memory from {} duplicate fragments:\n- {}",
+                group.len(),
+                group[0].summary.trim()
+            );
             report.proposals += 1;
             if !dry_run {
-                let project_for_write = group
-                    .first()
-                    .map(|m| m.project.as_str())
-                    .or(project)
-                    .unwrap_or("global");
                 let proposal_id =
                     db::insert_reflection_proposal(db, project_for_write, kind, &ids, &summary)
                         .await?;
                 report.proposals_written.push(proposal_id);
                 if apply {
-                    let memory_id = crate::compress::remember(
+                    crate::compress::remember(
                         db,
                         embedder,
                         store,
@@ -178,17 +112,6 @@ pub async fn run(
                     )
                     .await?;
                     db::mark_reflection_proposal_applied(db, proposal_id).await?;
-                    for id in ids {
-                        let _ = db::record_memory_feedback(
-                            db,
-                            id,
-                            project_for_write,
-                            "consolidated",
-                            -0.5,
-                            Some(&format!("superseded by consolidated memory {memory_id}")),
-                        )
-                        .await;
-                    }
                     report.applied += 1;
                 }
             }
@@ -199,15 +122,8 @@ pub async fn run(
 
 // ── Transitive synthesis (Track B) ──────────────────────────────────────────
 //
-// Distinct from `run` (which textually CONSOLIDATES near-duplicates and records
-// −0.5 on the fragments it supersedes). Synthesis COMBINES complementary facts
-// that share an entity into NEW derived facts the store never held explicitly,
-// so a multi-hop question collapses to a single-hop retrieval. Derived memories
-// are ADDITIVE (originals untouched), and every source fact gets a POSITIVE
-// feedback bump — which populates the #5 temporal-trust signal
-// (`trust_ref_count` / `trust_last_validated_at`), so corroborated facts that
-// fed a derivation also rank higher in retrieval. Paper: M3 transitive reasoning
-// over stored memory + Finding 4 (trust earned over time, not a static scalar).
+// Synthesis groups related facts for inference. It never treats word overlap
+// as proof of a duplicate. Derived facts are quarantined for review.
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SynthesisReport {
@@ -336,7 +252,7 @@ pub async fn synthesize(
         ..Default::default()
     };
     // Facts are the multi-hop substrate.
-    let memories = db::get_memories_by_kind(db, project, "fact", limit).await?;
+    let memories = db::reflection_inputs(db, project, "fact", limit).await?;
     report.scanned = memories.len();
     let groups = find_synthesis_groups(&memories, 6, max_groups);
     report.groups = groups.len();
@@ -458,7 +374,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn groups_similar_fragments() {
+    fn similar_fragments_are_not_proof_of_equivalence() {
         let a = Memory {
             id: 1,
             project: "p".into(),
@@ -475,7 +391,7 @@ mod tests {
             tags: None,
             created_at: 2,
         };
-        assert_eq!(find_groups(&[a, b]).len(), 1);
+        assert!(find_groups(&[a, b]).is_empty());
     }
 
     #[test]
@@ -496,5 +412,133 @@ mod tests {
         })
         .collect();
         assert!(find_groups(&memories).is_empty());
+    }
+
+    #[tokio::test]
+    async fn consolidation_preserves_distinctions_across_all_entry_points() -> Result<()> {
+        let pairs = [
+            ("allow production changes", "allow no production changes"),
+            ("run the backup", "do not run the backup"),
+            ("deploy on Friday", "never deploy on Friday"),
+            ("prefer the blue theme", "prefer the red theme"),
+            ("prefer the blue theme", "no longer prefer the blue theme"),
+            ("use port 80", "correction: use port 81"),
+            ("voltage limit 5 V", "voltage limit 9 V"),
+            ("offset -12", "offset +12"),
+            ("read 20 MB", "read 20 Mb"),
+            ("Alice reports to Bob", "Bob reports to Alice"),
+            (
+                "a b c long alpha beta gamma delta omega theta sigma tau version 1",
+                "a b c long alpha beta gamma delta omega theta sigma tau version 2",
+            ),
+            ("use local cache", "use local cache"),
+            ("keep the backup", " keep the backup "),
+        ];
+        let store = crate::vectorstore::BruteForceStore;
+        for mode in ["manual", "scheduled", "automatic"] {
+            let path = std::env::temp_dir().join(format!("reflect-{}.db", uuid::Uuid::new_v4()));
+            let db = Database::new(path.to_str().unwrap()).await?;
+            db.migrate().await?;
+            let mut cfg = Config::default();
+            cfg.auto_dream.enabled = mode != "manual";
+            let mut originals = Vec::new();
+            let mut expected = Vec::new();
+            for (i, (a, b)) in pairs.iter().enumerate() {
+                let mut ids = Vec::new();
+                for text in [a, b] {
+                    let summary = format!("case{i} {}", text.trim_start());
+                    let id = crate::compress::remember(
+                        &db,
+                        None,
+                        &store,
+                        "p",
+                        "project",
+                        "preference",
+                        &summary,
+                        None,
+                    )
+                    .await?;
+                    originals.push((id, summary));
+                    ids.push(id);
+                }
+                if a.trim() == b.trim() {
+                    expected.push(ids);
+                }
+            }
+            crate::compress::remember(
+                &db,
+                None,
+                &store,
+                "q",
+                "project",
+                "preference",
+                "case0 allow production changes",
+                None,
+            )
+            .await?;
+            assert_eq!(
+                run(&db, None, &store, None, true, false, 200)
+                    .await?
+                    .proposals,
+                2
+            );
+            assert!(db::reflection_proposals(&db, None, None, 200)
+                .await?
+                .is_empty());
+            run(&db, None, &store, Some("p"), false, false, 200).await?;
+            let proposed = db::reflection_proposals(&db, None, Some("proposed"), 200).await?;
+            assert_eq!(proposed.len(), 2);
+            for p in proposed {
+                assert!(expected.contains(&p.source_memory_ids));
+            }
+            match mode {
+                "manual" => {
+                    assert_eq!(
+                        run(&db, None, &store, None, false, true, 200)
+                            .await?
+                            .applied,
+                        2
+                    );
+                }
+                "scheduled" => {
+                    // Give the fixture a completed idle interval without a wall-clock sleep.
+                    crate::sqlx::query("UPDATE memories SET created_at=created_at-3600")
+                        .execute(&db.pool)
+                        .await?;
+                    let options = crate::sweep::DreamSweepOptions {
+                        due_after_secs: 900,
+                        apply: cfg.auto_dream.enabled,
+                        dry_run: false,
+                        limit: 200,
+                    };
+                    let report =
+                        crate::sweep::run_dream_sweep(&db, &cfg, &options, None, &store).await?;
+                    assert_eq!(report.failed, 0);
+                    assert!(report.dreamed > 0);
+                }
+                _ => crate::auto_dream::run_pass(&db, &cfg, None, &store, "p", 3600).await,
+            }
+            assert_eq!(
+                db::reflection_proposals(&db, None, Some("applied"), 200)
+                    .await?
+                    .len(),
+                2,
+                "{mode}"
+            );
+            assert_eq!(
+                run(&db, None, &store, None, false, true, 200)
+                    .await?
+                    .applied,
+                0
+            );
+            let retrieved = db::get_recent_memories_in_namespace(&db, "local", "p", 200).await?;
+            for (id, text) in originals {
+                assert!(retrieved.iter().any(|m| m.id == id && m.summary == text));
+                assert!(db::feedback_for_memory(&db, id).await?.is_empty());
+            }
+            db.pool.close().await;
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
     }
 }
